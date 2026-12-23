@@ -119,6 +119,43 @@ fn word_buffer_returns_display_and_reflects_backspace() {
 }
 
 #[test]
+fn fourth_repeat_starts_new_sequence() {
+    check(&[
+        ("aaaa", "aâ"),
+        ("eeee", "eê"),
+        ("oooo", "oô"),
+    ]);
+}
+
+#[test]
+fn non_ascii_letters_are_literal_and_kept_in_word() {
+    check(&[
+        ("ư", "ư"),
+        ("Ư", "Ư"),
+        ("bưa", "bưa"),
+        ("đà", "đà"),
+    ]);
+
+    for c in ['ư', 'Ư', 'đ', 'é', 'Ế', 'ữ', 'ß', 'ñ'] {
+        assert!(!is_boundary(c), "{c:?} is a letter, not a boundary");
+        let mut wb = WordBuffer::default();
+        assert_eq!(wb.push(c), c.to_string(), "{c:?} must not be dropped");
+    }
+
+    let mut wb = WordBuffer::default();
+    wb.push('b');
+    assert_eq!(wb.push('ư'), "bư", "non-ASCII letter must stay in the active word");
+    assert_eq!(wb.push('a'), "bưa");
+}
+
+#[test]
+fn non_letter_keys_are_boundaries() {
+    for c in ['“', '”', '…', '\u{00A0}', '–'] {
+        assert!(is_boundary(c), "{c:?} should be a boundary");
+    }
+}
+
+#[test]
 fn boundary_keys_never_enter_raw() {
     for c in [' ', '\t', '\r', '\n', '.', ',', '!', '?', '1', '-'] {
         assert!(is_boundary(c), "{c:?} should be a boundary");

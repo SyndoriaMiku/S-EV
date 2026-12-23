@@ -125,6 +125,11 @@ struct Word {
 
 impl Word {
     fn key(&mut self, c: char) {
+        // Unsupported Unicode letters pass through literally; only ASCII keys are Telex controls.
+        if !c.is_ascii() {
+            self.letters.push(Letter::new(c, false));
+            return;
+        }
         let upper = c.is_ascii_uppercase();
         let lower = c.to_ascii_lowercase();
         let vowel_seen = self.letters.iter().any(Letter::is_vowel);
@@ -270,7 +275,7 @@ pub fn transform(raw: &str) -> String {
 
 /// Non-letter keys end the current word. Digits, punctuation and whitespace are all boundaries.
 pub fn is_boundary(c: char) -> bool {
-    !c.is_ascii_alphabetic()
+    !c.is_alphabetic()
 }
 
 /// Raw keystrokes of the word being typed.
