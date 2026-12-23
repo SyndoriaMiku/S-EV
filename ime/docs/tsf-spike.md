@@ -37,30 +37,37 @@ The approved ruling is machine-wide TSF registration:
   profile/category/CLSID and the old partial HKCU CLSID branch left by the earlier failed HKCU spike.
   It still requires elevation and never silently elevates.
 
-## Manual verification (not run by this implementation pass)
+## Manual verification (completed 2026-12-24)
 
-The implementation pass deliberately did **not** write HKLM, register the TIP, run an installer, or
-launch Notepad. Human-approved verification remains:
+The approved manual matrix was run against the x64 debug DLL at this fixed absolute path:
+`E:\Code\S-EV-ime\ime\target\x86_64-pc-windows-msvc\debug\sev_tsf.dll`.
 
-1. Build from a Developer shell:
-   `cargo build -p sev-tsf --target x86_64-pc-windows-msvc`.
-2. Install/copy `sev_tsf.dll` to its final fixed absolute path. Do not move it afterward.
-3. From an **elevated** Developer shell, run for example:
-   `target\x86_64-pc-windows-msvc\debug\tsf-spike.exe register "C:\Program Files\S-EV\sev_tsf.dll"`.
-   Confirm the command reports `registered`.
-4. Add/select the TIP in Windows keyboard settings, run `tsf-spike.exe watch 60000`, then click
-   ordinary Notepad. The expected no-text result is `activated=true`.
-5. Repeat the activation observation with elevated Notepad. No typed content is logged or retained.
-6. From an elevated Developer shell, run `tsf-spike.exe unregister`, then `status`; expect
-   `tip_registered=false`.
+1. Elevated `tsf-spike.exe register "E:\Code\S-EV-ime\ime\target\x86_64-pc-windows-msvc\debug\sev_tsf.dll"`
+   returned exit 0; `status` reported `tip_registered=true`.
+2. `vi-VN` was initially absent from the current user's language list and the HKLM profile had
+   `Enable=0`. With approval, the controller temporarily added `vi-VN` and the S-EV profile
+   InputMethodTip; no language-pack download occurred.
+3. Ordinary Notepad activation: after selecting `S-EV TSF spike` and clicking the editor,
+   `watch 300000` returned `activated=true`.
+4. Elevated Notepad activation: the first UAC attempt was canceled and its watch timed out. On the
+   retry, elevated Notepad launched successfully; after selecting `S-EV TSF spike` and clicking
+   the editor, `watch 300000` returned `activated=true`.
+5. Cleanup: elevated `tsf-spike.exe unregister` returned exit 0 and `status` reported
+   `tip_registered=false`. Read-only registry queries confirmed both the HKLM probe CLSID and old
+   HKCU probe CLSID were absent. The temporary `vi-VN` entry was removed; the language list returned
+   to the original `en-US` input methods.
 
-## Environment and unresolved manual result
+This probe never reads or writes keyboard text; activation is the only runtime observation.
 
-- Prior environment: Windows 10 Pro 26H2 build 26300.10251 x64; Rust 1.100.1; target
+## Verified environment and result
+
+- Windows 10 Pro 26H2 build 26300.10251 x64; Rust 1.100.1; target
   `x86_64-pc-windows-msvc`; Visual Studio 18 Community with MSVC 14.51.36231 and Windows SDK
   10.0.26100.0.
-- Ordinary/elevated Notepad activation is still **unverified** because this pass was forbidden from
-  registering HKLM or launching apps. The human must run the manual matrix above before claiming
-  TSF support in either process.
+- TSF activation was verified in both ordinary and elevated Notepad after elevated machine-wide
+  registration. The first canceled UAC attempt is recorded as an expected user-cancellation event,
+  not a registration failure.
+- Machine-wide registration and temporary language/profile state were fully cleaned up after the
+  matrix. No manual acceptance gap remains for Task 1 activation.
 - The known LNK4104 warning about exported COM symbols being marked PRIVATE remains benign; COM
   exports must remain public.
