@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sev-tsf"]
+members = ["crates/sev-core", "crates/sev-tsf"]
 
 [workspace.package]
 edition = "2024"
