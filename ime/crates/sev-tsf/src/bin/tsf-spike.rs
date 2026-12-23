@@ -2,8 +2,8 @@
 //!
 //! Usage:
 //!   tsf-spike status                 (read-only; no COM initialization)
-//!   tsf-spike register <sev_tsf.dll> (refuses: machine-wide TSF profile API is out of HKCU scope)
-//!   tsf-spike unregister             (removes this probe's partial HKCU CLSID tree only)
+//!   tsf-spike register <sev_tsf.dll> (explicit machine-wide registration; elevated shell required)
+//!   tsf-spike unregister             (explicit machine-wide cleanup; elevated shell required)
 //!   tsf-spike watch <milliseconds>   (waits for the TIP's Activate signal)
 
 use std::env;
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
 
     let result: Result<(), String> = match args.as_slice() {
         [cmd] if cmd == "status" => {
-            println!("hkcu_clsid_registered={}", sev_tsf::user_tip_registered());
+            println!("tip_registered={}", sev_tsf::tip_registered());
             Ok(())
         }
         [cmd, dll] if cmd == "register" => sev_tsf::register_user_tip(dll)
