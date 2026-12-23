@@ -1,56 +1,56 @@
 //! Task 1 spike: a no-op x64 TSF text input processor (TIP) used only to verify
-//! HKCU registration and activation. Not production code; see docs/tsf-spike.md.
+//! registration and activation. Not production code; see docs/tsf-spike.md.
 
 use std::ffi::c_void;
+use std::fmt;
 use std::iter::once;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, ERROR_SUCCESS, HINSTANCE,
-    HMODULE, S_FALSE, S_OK, TRUE,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_ACCESSDENIED, E_FAIL, E_POINTER,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HINSTANCE, HMODULE, S_FALSE, S_OK,
+    TRUE,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IClassFactory, IClassFactory_Impl,
-};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegDeleteTreeW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr, ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfThreadMgr,
+    ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfThreadMgr,
 };
 use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
-/// Spike-only CLSID and profile GUID (not the product's final identifiers).
+/// Spike-only CLSID (not the product's final identifier).
 const TIP_CLSID: u128 = 0xc017369c_a817_40f9_9412_2d83cd27e764;
-const TIP_PROFILE: u128 = 0xb138dd05_068e_4f59_83df_1baeecb7ae38;
-/// vi-VN; the profile is never enabled by default.
-const LANGID_VI_VN: u16 = 0x042A;
-const TIP_DESCRIPTION: &str = "S-EV TSF spike";
-
 const DLL_PROCESS_ATTACH: u32 = 1;
+
+static MODULE: AtomicIsize = AtomicIsize::new(0);
+static LIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 
 /// Auto-reset event, in the current logon session, that `Activate` signals so the
 /// probe can report activation without recording any typed content.
 pub const ACTIVATION_EVENT: &str = r"Local\sev-tsf-spike-activated";
 
-static MODULE: AtomicIsize = AtomicIsize::new(0);
-static LIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
-
-fn tip_clsid() -> GUID {
-    GUID::from_u128(TIP_CLSID)
+/// A failed registration step: which step failed and its HRESULT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegError {
+    pub step: &'static str,
+    pub hr: HRESULT,
 }
 
-fn tip_profile() -> GUID {
-    GUID::from_u128(TIP_PROFILE)
+impl fmt::Display for RegError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed (0x{:08X})", self.step, self.hr.0 as u32)
+    }
 }
 
-/// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, the form used under `CLSID\`.
+impl std::error::Error for RegError {}
+
+pub type SpikeResult<T> = std::result::Result<T, RegError>;
+
 fn clsid_string(v: u128) -> String {
     format!(
         "{{{:08x}-{:04x}-{:04x}-{:04x}-{:012x}}}",
@@ -62,7 +62,6 @@ fn clsid_string(v: u128) -> String {
     )
 }
 
-/// Runs `f` and converts a panic into `E_FAIL`, so no panic crosses the COM ABI.
 fn guard(f: impl FnOnce() -> HRESULT) -> HRESULT {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(E_FAIL)
 }
@@ -71,95 +70,33 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(once(0)).collect()
 }
 
-fn as_bytes(w: &[u16]) -> &[u8] {
-    // SAFETY: u16 has no padding; the byte view covers exactly the same memory.
-    unsafe { std::slice::from_raw_parts(w.as_ptr().cast(), w.len() * 2) }
-}
-
 fn clsid_key() -> String {
     format!(r"Software\Classes\CLSID\{}", clsid_string(TIP_CLSID))
 }
 
-/// Writes a REG_SZ value under `HKEY_CURRENT_USER`. This is the only registry write this crate makes.
-fn set_hkcu_string(subkey: &str, name: &str, value: &str) -> Result<()> {
-    let subkey = wide(subkey);
-    let name = wide(name);
-    let data = wide(value);
-    // SAFETY: all buffers are NUL-terminated UTF-16 and live for the duration of the calls.
-    unsafe {
-        let mut key = HKEY::default();
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-        .ok()?;
-        let written = RegSetValueExW(
-            key,
-            PCWSTR(name.as_ptr()),
-            None,
-            REG_SZ,
-            Some(as_bytes(&data)),
-        )
-        .ok();
-        let _ = RegCloseKey(key);
-        written
-    }
+/// Refuses before any registry or TSF API call. TSF's profile registration API writes
+/// machine-wide profile metadata under HKLM, outside the approved HKCU-only scope.
+pub fn register_user_tip(_dll_path: &str) -> SpikeResult<()> {
+    Err(RegError {
+        step: "RegisterProfile (requires machine-wide TSF registration)",
+        hr: E_ACCESSDENIED,
+    })
 }
 
-/// Registers the spike TIP for the current user. `dll_path` is the full path of `sev_tsf.dll`.
-pub fn register_user_tip(dll_path: &str) -> Result<()> {
-    let clsid = clsid_key();
-    let inproc = format!(r"{clsid}\InprocServer32");
-    set_hkcu_string(&clsid, "", TIP_DESCRIPTION)?;
-    set_hkcu_string(&inproc, "", dll_path)?;
-    set_hkcu_string(&inproc, "ThreadingModel", "Apartment")?;
-
-    let desc: Vec<u16> = TIP_DESCRIPTION.encode_utf16().collect();
-    let icon: Vec<u16> = dll_path.encode_utf16().collect();
-    // SAFETY: COM calls with valid, in-scope GUIDs and slices; COM is initialized by the caller.
-    unsafe {
-        let profiles: ITfInputProcessorProfileMgr =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        profiles.RegisterProfile(
-            &tip_clsid(),
-            LANGID_VI_VN,
-            &tip_profile(),
-            &desc,
-            &icon,
-            0,
-            HKL::default(),
-            0,
-            false,
-            0,
-        )?;
-        let categories: ITfCategoryMgr =
-            CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
-        categories.RegisterCategory(&tip_clsid(), &GUID_TFCAT_TIP_KEYBOARD, &tip_clsid())?;
+/// Removes partial state left by the earlier probe version. This touches only the probe's
+/// unique HKCU CLSID tree; missing keys are harmless and repeated cleanup is safe.
+pub fn unregister_user_tip() -> SpikeResult<()> {
+    let subkey = wide(&clsid_key());
+    // SAFETY: NUL-terminated path under HKCU, using the spike's unique CLSID only.
+    let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr())) };
+    if code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(RegError {
+            step: "DeleteHKCUClsid",
+            hr: HRESULT::from_win32(code.0),
+        })
     }
-    Ok(())
-}
-
-/// Removes everything `register_user_tip` wrote.
-pub fn unregister_user_tip() -> Result<()> {
-    // SAFETY: as in `register_user_tip`.
-    unsafe {
-        let profiles: ITfInputProcessorProfileMgr =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        profiles.UnregisterProfile(&tip_clsid(), LANGID_VI_VN, &tip_profile(), 0)?;
-        let categories: ITfCategoryMgr =
-            CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
-        categories.UnregisterCategory(&tip_clsid(), &GUID_TFCAT_TIP_KEYBOARD, &tip_clsid())?;
-        let subkey = wide(&clsid_key());
-        RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr())).ok()?;
-    }
-    Ok(())
 }
 
 /// Reports whether the spike CLSID key exists under HKCU. It does not show activation state.
@@ -206,7 +143,7 @@ fn signal_activation() {
     }
 }
 
-/// The TIP object. It does nothing to keyboard input: it only reports activation to the debugger.
+/// The TIP object. It does nothing to keyboard input: it only signals activation.
 #[implement(ITfTextInputProcessor)]
 struct Tip;
 
@@ -255,7 +192,7 @@ impl IClassFactory_Impl for Factory_Impl {
         }
         guard_result(|| {
             let tip: IUnknown = Tip::new().into();
-            // SAFETY: COM passes valid `riid`/`ppvobject`; `query` writes the interface on success.
+            // SAFETY: COM passes valid `riid`/`ppvobject`; query writes on success.
             unsafe { tip.query(riid, ppvobject).ok() }
         })
     }
@@ -282,7 +219,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         // SAFETY: caller passes valid pointers (checked above).
         unsafe {
             *ppv = std::ptr::null_mut();
-            if *rclsid != tip_clsid() {
+            if *rclsid != GUID::from_u128(TIP_CLSID) {
                 return CLASS_E_CLASSNOTAVAILABLE;
             }
             let factory: IClassFactory = Factory.into();
@@ -322,9 +259,15 @@ pub unsafe extern "system" fn DllMain(
 /// Called by regsvr32 or the host.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    guard(|| match module_path().and_then(|p| register_user_tip(&p)) {
-        Ok(()) => S_OK,
-        Err(e) => e.code(),
+    guard(|| {
+        let path = match module_path() {
+            Ok(path) => path,
+            Err(error) => return error.code(),
+        };
+        match register_user_tip(&path) {
+            Ok(()) => S_OK,
+            Err(error) => error.hr,
+        }
     })
 }
 
@@ -334,7 +277,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     guard(|| match unregister_user_tip() {
         Ok(()) => S_OK,
-        Err(e) => e.code(),
+        Err(e) => e.hr,
     })
 }
 
@@ -362,17 +305,31 @@ mod tests {
 
     #[test]
     fn spike_clsid_yields_factory_that_creates_tip() {
-        let clsid = tip_clsid();
+        let clsid = GUID::from_u128(TIP_CLSID);
         let mut ppv: *mut c_void = std::ptr::null_mut();
         // SAFETY: valid pointers to local values.
         let hr = unsafe { DllGetClassObject(&clsid, &IClassFactory::IID, &mut ppv) };
         assert_eq!(hr, S_OK);
         assert!(!ppv.is_null());
-        // SAFETY: `ppv` was produced by a successful QueryInterface, so it owns one reference.
+        // SAFETY: `ppv` owns the reference returned by QueryInterface.
         let factory = unsafe { IClassFactory::from_raw(ppv) };
-        // SAFETY: activation is through the tested class factory and requests the TIP interface.
+        // SAFETY: requests the TIP interface through the class factory.
         let tip: ITfTextInputProcessor = unsafe { factory.CreateInstance(None) }.unwrap();
         drop(tip);
         drop(factory);
+    }
+
+    #[test]
+    fn registration_refuses_without_registry_mutation() {
+        let err = register_user_tip(r"C:\S-EV\sev_tsf.dll").unwrap_err();
+        assert_eq!(
+            err.step,
+            "RegisterProfile (requires machine-wide TSF registration)"
+        );
+        assert_eq!(err.hr, E_ACCESSDENIED);
+        assert_eq!(
+            err.to_string(),
+            "RegisterProfile (requires machine-wide TSF registration) failed (0x80070005)"
+        );
     }
 }

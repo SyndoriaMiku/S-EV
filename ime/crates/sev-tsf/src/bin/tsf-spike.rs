@@ -2,8 +2,8 @@
 //!
 //! Usage:
 //!   tsf-spike status                 (read-only; no COM initialization)
-//!   tsf-spike register <sev_tsf.dll> (writes HKCU and TSF profile)
-//!   tsf-spike unregister
+//!   tsf-spike register <sev_tsf.dll> (refuses: machine-wide TSF profile API is out of HKCU scope)
+//!   tsf-spike unregister             (removes this probe's partial HKCU CLSID tree only)
 //!   tsf-spike watch <milliseconds>   (waits for the TIP's Activate signal)
 
 use std::env;
