@@ -136,7 +136,7 @@ fn plan_machine_registration(dll_path: &str) -> SpikeResult<RegistrationPlan> {
     let is_dll = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-    if dll_path.trim().is_empty() || !path.is_absolute() || !is_dll {
+    if dll_path.trim().is_empty() || !path.is_absolute() || !is_dll || !path.is_file() {
         return Err(RegError {
             step: "ValidateDllPath",
             hr: E_INVALIDARG,
@@ -397,8 +397,7 @@ fn register_with<S: RegistrationSystem>(
             hr: E_UNEXPECTED,
         });
     }
-    let created_tip = !tip_existed;
-
+    let mut created_tip = false;
     let mut created_clsid = false;
     let mut profile_attempted = false;
     let mut category_attempted = false;
@@ -420,6 +419,15 @@ fn register_with<S: RegistrationSystem>(
         system.set_hklm_string(&plan.clsid_key, "", TIP_DESCRIPTION)?;
         system.set_hklm_string(&plan.inproc_key, "", &plan.dll_path)?;
         system.set_hklm_string(&plan.inproc_key, "ThreadingModel", "Apartment")?;
+        // RegisterProfile writes under this key. Create it ourselves so its disposition
+        // proves whether this call may delete it during rollback.
+        if !system.create_hklm_key(&plan.tip_key)? {
+            return Err(RegError {
+                step: "RefuseOverwrite",
+                hr: E_UNEXPECTED,
+            });
+        }
+        created_tip = true;
         profile_attempted = true;
         system.register_profile(&plan.dll_path)?;
         category_attempted = true;
@@ -445,20 +453,19 @@ fn register_with<S: RegistrationSystem>(
     Ok(())
 }
 
-/// Runs all cleanup calls even when an earlier one fails; TSF unregister errors are
-/// ignored so partial or absent profile state is safe to clean repeatedly. Returns the
-/// first registry deletion error, if any.
+/// Runs every cleanup step even if an earlier one fails. The first failure is returned so
+/// the command cannot print success when unregistering a profile or category failed.
 fn unregister_with<S: RegistrationSystem>(system: &mut S, elevated: bool) -> SpikeResult<()> {
     ensure_elevated(elevated)?;
-    let _ = system.unregister_category();
-    let _ = system.unregister_profile();
-    let checks = [
+    let results = [
+        system.unregister_category(),
+        system.unregister_profile(),
         system.delete_hklm_tree(&tip_registry_subkey()),
         system.delete_hklm_tree(&clsid_registry_subkey()),
         system.delete_hkcu_tree(&clsid_registry_subkey()),
     ];
     let mut first_error = None;
-    for result in checks {
+    for result in results {
         if let Err(error) = result {
             if first_error.is_none() {
                 first_error = Some(error);
@@ -563,6 +570,9 @@ impl IClassFactory_Impl for Factory_Impl {
         if punkouter.is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
+        if ppvobject.is_null() {
+            return Err(E_POINTER.into());
+        }
         guard_result(|| {
             let tip: IUnknown = Tip::new().into();
             // SAFETY: COM passes valid `riid`/`ppvobject`; query writes on success.
@@ -659,13 +669,14 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const ABS_DLL: &str = r"C:\Program Files\S-EV\sev_tsf.dll";
+    const ABS_DLL: &str = r"C:\Windows\System32\ole32.dll";
 
     #[derive(Default)]
     struct FakeSystem {
         keys: BTreeSet<String>,
         values: BTreeMap<(String, String), String>,
         hkcu_keys: BTreeSet<String>,
+        raced_in_on_create: Option<String>,
         calls: Vec<String>,
         fail: Option<&'static str>,
     }
@@ -704,6 +715,10 @@ mod tests {
             };
             self.calls.push(format!("{step}:{subkey}"));
             self.check(step)?;
+            if self.raced_in_on_create.as_deref() == Some(subkey) {
+                self.keys.insert(subkey.to_owned());
+                return Ok(false);
+            }
             Ok(self.keys.insert(subkey.to_owned()))
         }
 
@@ -810,6 +825,72 @@ mod tests {
     }
 
     #[test]
+    fn factory_rejects_null_output_pointer() {
+        let clsid = tip_clsid();
+        let mut ppv: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid pointers to local values.
+        let hr = unsafe { DllGetClassObject(&clsid, &IClassFactory::IID, &mut ppv) };
+        assert_eq!(hr, S_OK);
+        assert!(!ppv.is_null());
+        // SAFETY: `ppv` owns one reference from QueryInterface.
+        let factory = unsafe { IClassFactory::from_raw(ppv) };
+        let raw = Interface::as_raw(&factory);
+        // SAFETY: calls the class factory entry point with a null out pointer; it must reject
+        // with E_POINTER without dereferencing that pointer.
+        let hr = unsafe {
+            (IClassFactory::vtable(&factory).CreateInstance)(
+                raw,
+                std::ptr::null_mut(),
+                &ITfTextInputProcessor::IID,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, E_POINTER);
+        drop(factory);
+    }
+
+    #[test]
+    fn registration_plan_rejects_missing_dll_file_before_any_write() {
+        let missing = r"C:\Windows\System32\sev_does_not_exist_918273.dll";
+        let err = plan_machine_registration(missing).unwrap_err();
+        assert_eq!(err.step, "ValidateDllPath");
+        assert_eq!(err.hr, E_INVALIDARG);
+        let mut system = FakeSystem::default();
+        let _ = register_with(&mut system, true, missing).unwrap_err();
+        assert!(system.calls.is_empty());
+        assert!(system.keys.is_empty());
+        assert!(plan_machine_registration(ABS_DLL).is_ok());
+    }
+
+    #[test]
+    fn registration_refuses_existing_tip_key_without_deleting_it() {
+        let mut system = FakeSystem::default();
+        system.keys.insert(tip_registry_subkey());
+        let err = register_with(&mut system, true, ABS_DLL).unwrap_err();
+        assert_eq!(err.step, "RefuseOverwrite");
+        assert!(system.keys.contains(&tip_registry_subkey()));
+        assert!(!system.keys.contains(&clsid_registry_subkey()));
+    }
+
+    #[test]
+    fn rollback_does_not_delete_racy_tip_key_created_after_preflight() {
+        let mut system = FakeSystem {
+            raced_in_on_create: Some(tip_registry_subkey()),
+            ..Default::default()
+        };
+        let err = register_with(&mut system, true, ABS_DLL).unwrap_err();
+        assert_eq!(err.step, "RefuseOverwrite");
+        assert!(system.keys.contains(&tip_registry_subkey()));
+        assert!(!system.keys.contains(&clsid_registry_subkey()));
+        assert!(
+            !system
+                .calls
+                .iter()
+                .any(|call| call == &format!("delete_tip:{}", tip_registry_subkey()))
+        );
+    }
+
+    #[test]
     fn elevation_guard_rejects_non_elevated_registration() {
         let err = ensure_elevated(false).unwrap_err();
         assert_eq!(err.step, "ElevationRequired");
@@ -826,11 +907,9 @@ mod tests {
     }
 
     #[test]
-    fn registration_plan_requires_absolute_dll_path() {
+    fn registration_plan_accepts_existing_absolute_dll_and_rejects_relative() {
         let relative = plan_machine_registration(r"relative\sev_tsf.dll").unwrap_err();
         assert_eq!(relative.step, "ValidateDllPath");
-        let other_absolute = plan_machine_registration(r"D:\Temp\sev_tsf.dll").unwrap();
-        assert_eq!(other_absolute.dll_path, r"D:\Temp\sev_tsf.dll");
         let plan = plan_machine_registration(ABS_DLL).unwrap();
         assert_eq!(plan.dll_path, ABS_DLL);
         assert_eq!(plan.clsid_key, clsid_registry_subkey());
@@ -896,6 +975,7 @@ mod tests {
                 "set_description:".to_owned(),
                 "set_dll:".to_owned(),
                 "set_threading:ThreadingModel".to_owned(),
+                format!("create_inproc:{}", tip_registry_subkey()),
                 "register_profile".to_owned(),
                 "register_category".to_owned(),
             ]
@@ -915,6 +995,7 @@ mod tests {
         assert_eq!(
             &system.calls[10..],
             [
+                "register_profile".to_owned(),
                 "register_category".to_owned(),
                 "unregister_category".to_owned(),
                 "unregister_profile".to_owned(),
@@ -937,6 +1018,7 @@ mod tests {
         assert_eq!(
             &system.calls[9..],
             [
+                "create_inproc:Software\\Microsoft\\CTF\\TIP\\{c017369c-a817-40f9-9412-2d83cd27e764}".to_owned(),
                 "register_profile".to_owned(),
                 "unregister_profile".to_owned(),
                 format!("delete_tip:{}", tip_registry_subkey()),
@@ -960,7 +1042,6 @@ mod tests {
             [
                 "set_description:".to_owned(),
                 "set_dll:".to_owned(),
-                format!("delete_tip:{}", tip_registry_subkey()),
                 format!("delete_clsid:{}", clsid_registry_subkey()),
             ]
         );
@@ -975,27 +1056,30 @@ mod tests {
     }
 
     #[test]
-    fn unregister_runs_all_steps_despite_tsf_unregister_errors() {
-        let mut system = FakeSystem {
-            fail: Some("unregister_category"),
-            ..Default::default()
-        };
-        system.keys.insert(clsid_registry_subkey());
-        system.keys.insert(tip_registry_subkey());
-        system.hkcu_keys.insert(clsid_registry_subkey());
-        unregister_with(&mut system, true).unwrap();
-        assert!(system.keys.is_empty());
-        assert!(system.hkcu_keys.is_empty());
-        assert_eq!(
-            system.calls,
-            [
-                "unregister_category".to_owned(),
-                "unregister_profile".to_owned(),
-                format!("delete_tip:{}", tip_registry_subkey()),
-                format!("delete_clsid:{}", clsid_registry_subkey()),
-                format!("delete_hkcu:{}", clsid_registry_subkey()),
-            ]
-        );
+    fn unregister_reports_tsf_errors_after_running_all_cleanup_steps() {
+        for failure in ["unregister_category", "unregister_profile"] {
+            let mut system = FakeSystem {
+                fail: Some(failure),
+                ..Default::default()
+            };
+            system.keys.insert(clsid_registry_subkey());
+            system.keys.insert(tip_registry_subkey());
+            system.hkcu_keys.insert(clsid_registry_subkey());
+            let err = unregister_with(&mut system, true).unwrap_err();
+            assert_eq!(err.step, "FakeFailure");
+            assert!(system.keys.is_empty());
+            assert!(system.hkcu_keys.is_empty());
+            assert_eq!(
+                system.calls,
+                [
+                    "unregister_category".to_owned(),
+                    "unregister_profile".to_owned(),
+                    format!("delete_tip:{}", tip_registry_subkey()),
+                    format!("delete_clsid:{}", clsid_registry_subkey()),
+                    format!("delete_hkcu:{}", clsid_registry_subkey()),
+                ]
+            );
+        }
     }
 
     #[test]
