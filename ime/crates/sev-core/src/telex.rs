@@ -17,8 +17,6 @@ struct Letter {
     /// `d` with a stroke (`đ`).
     stroke: bool,
     upper: bool,
-    /// `ư` created from a standalone `w`; undo turns it back into a literal `w`.
-    from_w: bool,
 }
 
 impl Letter {
@@ -28,7 +26,6 @@ impl Letter {
             shape: Shape::Plain,
             stroke: false,
             upper,
-            from_w: false,
         }
     }
 
@@ -175,25 +172,11 @@ impl Word {
         }
     }
 
+    /// Simple Telex: a standalone `w` stays `w`; `w` only shapes `a`/`o`/`u`.
     fn key_w(&mut self, upper: bool) {
         let run = vowel_run(&self.letters);
         if run.is_empty() {
-            if self
-                .letters
-                .last()
-                .is_some_and(|l| l.base == 'w' && l.from_w)
-            {
-                // `www` ends as a single `w`, per the design table.
-                return;
-            } else if self.letters.iter().any(|l| l.base == 'w') {
-                self.letters.push(Letter::new('w', upper));
-            } else {
-                self.letters.push(Letter {
-                    shape: Shape::Horn,
-                    from_w: true,
-                    ..Letter::new('u', upper)
-                });
-            }
+            self.letters.push(Letter::new('w', upper));
             return;
         }
 
@@ -209,20 +192,10 @@ impl Word {
             })
             .collect();
         if !undo.is_empty() {
-            let mut literal_needed = true;
             for i in undo {
-                let l = &mut self.letters[i];
-                if l.from_w {
-                    l.base = 'w';
-                    l.shape = Shape::Plain;
-                    literal_needed = false;
-                } else {
-                    l.shape = Shape::Plain;
-                }
+                self.letters[i].shape = Shape::Plain;
             }
-            if literal_needed {
-                self.letters.push(Letter::new('w', upper));
-            }
+            self.letters.push(Letter::new('w', upper));
             return;
         }
 

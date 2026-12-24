@@ -26,7 +26,7 @@ fn spec_examples() {
         ("chowf", "chờ"),
         ("aaa", "aa"),
         ("dd", "đ"),
-        ("w", "ư"),
+        ("w", "w"),
         ("Thuowngf", "Thường"),
     ]);
 }
@@ -37,7 +37,23 @@ fn flexible_order_placement() {
         ("dangd", "đang"),
         ("nguoiwf", "người"),
         ("duowcj", "dược"),
-        ("tw", "tư"),
+        ("tuw", "tư"),
+    ]);
+}
+
+#[test]
+fn simple_telex_keeps_standalone_w_literal() {
+    check(&[
+        ("w", "w"),
+        ("ww", "ww"),
+        ("www", "www"),
+        ("tw", "tw"),
+        ("wa", "wa"),
+        ("aw", "ă"),
+        ("ow", "ơ"),
+        ("uw", "ư"),
+        ("uow", "ươ"),
+        ("new", "new"),
     ]);
 }
 
@@ -73,7 +89,7 @@ fn repeated_keys_reverse() {
         ("eee", "ee"),
         ("ooo", "oo"),
         ("ddd", "dd"),
-        ("www", "w"),
+        ("www", "www"),
     ]);
 }
 
