@@ -304,6 +304,8 @@ struct ConfigCache {
     loaded: bool,
     seen: Option<Vec<u8>>,
     config: Config,
+    #[cfg(test)]
+    reads: usize,
 }
 
 impl ConfigCache {
@@ -313,11 +315,17 @@ impl ConfigCache {
             loaded: false,
             seen: None,
             config: Config::default(),
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
     /// Reloads when the file bytes change, so config edits apply without reactivation.
     fn current(&mut self) -> Config {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         let bytes = self.path.as_ref().and_then(|path| fs::read(path).ok());
         if self.loaded && bytes == self.seen {
             return self.config.clone();
@@ -673,6 +681,28 @@ fn selection_still_owned(
     }
 }
 
+fn move_caret_to_composition_end(
+    context: &ITfContext,
+    composition: &ITfComposition,
+    ec: u32,
+) -> Result<()> {
+    // Clone first: collapsing the composition's own range would move the owned range itself.
+    let range = unsafe { composition.GetRange() }?;
+    let caret = unsafe { range.Clone() }?;
+    // SAFETY: caret is a live range copy in this context and edit session.
+    unsafe { caret.Collapse(ec, TF_ANCHOR_END) }?;
+    let mut selection = TF_SELECTION {
+        range: ManuallyDrop::new(Some(caret)),
+        style: Default::default(),
+    };
+    // SAFETY: one live TF_SELECTION entry is passed for this edit cookie.
+    let result = unsafe { context.SetSelection(ec, std::slice::from_ref(&selection)) };
+    // SAFETY: recover our owned range reference; SetSelection does not take ownership of the
+    // caller's TF_SELECTION array entries.
+    drop(unsafe { ManuallyDrop::take(&mut selection.range) });
+    result
+}
+
 fn set_composition_text(
     shared: &Rc<Shared>,
     context: &ITfContext,
@@ -685,7 +715,7 @@ fn set_composition_text(
         let range = unsafe { composition.GetRange() }?;
         // SAFETY: ec is the active write edit cookie; range belongs to this context.
         unsafe { range.SetText(ec, 0, &utf16(text)) }?;
-        return Ok(());
+        return move_caret_to_composition_end(context, &composition, ec);
     }
 
     let mut selection = TF_SELECTION {
@@ -707,8 +737,14 @@ fn set_composition_text(
     }
     // SAFETY: GetSelection returned one owned range in selection.range.
     let range = unsafe { ManuallyDrop::take(&mut selection.range) }.ok_or(E_FAIL)?;
-    // SAFETY: collapse the selection copy at the caret end.
-    unsafe { range.Collapse(ec, TF_ANCHOR_END) }?;
+    // Typing over a non-collapsed selection replaces that selected text in this edit session.
+    let empty = unsafe { range.IsEmpty(ec) }?.as_bool();
+    if !empty {
+        // SAFETY: range is the app selection inside this write edit session.
+        unsafe { range.SetText(ec, 0, &[]) }?;
+    }
+    // SAFETY: collapse at the start to place the new composition at the replacement point.
+    unsafe { range.Collapse(ec, TF_ANCHOR_START) }?;
     let manager: ITfContextComposition = context.cast()?;
     let sink: ITfCompositionSink = CompositionSink::new_object(shared.clone()).into();
     // SAFETY: manager and collapsed range are live; the sink stays referenced by TSF.
@@ -728,7 +764,7 @@ fn set_composition_text(
         let composition_range = unsafe { composition.GetRange() }?;
         // SAFETY: replacing the empty S-EV composition text only.
         unsafe { composition_range.SetText(ec, 0, &utf16(text)) }?;
-        Ok(())
+        move_caret_to_composition_end(context, &composition, ec)
     })();
     if let Err(error) = result {
         // Never drop a host composition un-ended after StartComposition succeeded.
@@ -976,8 +1012,7 @@ fn key_down(
     if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
         return Ok(BOOL(0));
     }
-    let foreground = foreground_name_cached(shared);
-    key_down_with_foreground(shared, pic.as_ref(), wparam.0 as u32, foreground.as_deref())
+    key_down_with_foreground(shared, pic.as_ref(), wparam.0 as u32, None)
 }
 
 /// Key phase: performs all composition edits/termination and reports whether the key
@@ -986,7 +1021,7 @@ fn key_down_with_foreground(
     shared: &Rc<Shared>,
     context: Option<&ITfContext>,
     vk: u32,
-    foreground: Option<&str>,
+    _foreground: Option<&str>,
 ) -> Result<BOOL> {
     if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
         lock_meta(shared)?.pending = None;
@@ -1012,14 +1047,12 @@ fn key_down_with_foreground(
         }
         return Ok(BOOL(0));
     }
-    let config = current_config(shared)?;
-    let active_now = config_allows(&config, foreground);
     let current_context = pic.clone().or_else(|| {
         lock_meta(shared)
             .ok()
             .and_then(|meta| meta.last_context.clone())
     });
-    if pending.intent == KeyIntent::End || !active_now {
+    if pending.intent == KeyIntent::End {
         let target = pending.target.or(current_context);
         let _ = end_owned_composition(shared, target.as_ref());
         if let Some(context) = pic.clone() {
@@ -1341,6 +1374,7 @@ mod tests {
         end_attempts: usize,
         set_calls: usize,
         selection_calls: usize,
+        selection_set_calls: usize,
         request_calls: usize,
         fail_start: bool,
         fail_get_range: bool,
@@ -1417,10 +1451,8 @@ mod tests {
             context.text = chars.into_iter().collect();
             data.start = start;
             data.end = start + new_chars.len();
-            if context.composition_active && Rc::ptr_eq(&self.data, &context.composition_range) {
-                context.selection_start = data.end;
-                context.selection_end = data.end;
-            }
+            // Deliberately does NOT move the context selection: production code must set
+            // the caret explicitly after composition edits.
             Ok(())
         }
 
@@ -1669,7 +1701,22 @@ mod tests {
             _ulcount: u32,
             _pselection: *const TF_SELECTION,
         ) -> Result<()> {
-            Err(E_NOTIMPL.into())
+            let range = {
+                if _ulcount == 0 || _pselection.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                // SAFETY: caller passes `_ulcount` valid TF_SELECTION entries.
+                let selection = unsafe { &*_pselection };
+                // SAFETY: ManuallyDrop<Option<ITfRange>> is live for this call.
+                let range = (*selection.range).as_ref().ok_or(E_POINTER)?;
+                lookup_range(range).ok_or(E_FAIL)?
+            };
+            let data = range.borrow();
+            let mut state = self.state.borrow_mut();
+            state.selection_set_calls += 1;
+            state.selection_start = data.start;
+            state.selection_end = data.end;
+            Ok(())
         }
 
         fn GetStart(&self, _ec: u32) -> Result<ITfRange> {
@@ -1738,11 +1785,15 @@ mod tests {
             if context.composition_active {
                 return Err(E_FAIL.into());
             }
-            let position = context.selection_end;
-            let range = Rc::new(RefCell::new(RangeData {
-                start: position,
-                end: position,
-            }));
+            let (start, end) = _pcompositionrange
+                .as_ref()
+                .and_then(lookup_range)
+                .map(|data| {
+                    let data = data.borrow();
+                    (data.start, data.end)
+                })
+                .unwrap_or((context.selection_end, context.selection_end));
+            let range = Rc::new(RefCell::new(RangeData { start, end }));
             context.composition_range = range;
             context.composition_active = true;
             drop(context);
@@ -1865,6 +1916,85 @@ mod tests {
         shared.owner_thread = current_thread().wrapping_add(1);
         let shared = Rc::new(shared);
         assert!(blocked_owner(&shared));
+    }
+
+    #[test]
+    fn first_letter_replaces_non_collapsed_selection_and_keeps_typing() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        state.borrow_mut().text = "xx".into();
+        state.borrow_mut().selection_start = 0;
+        state.borrow_mut().selection_end = 2;
+        for c in "hoaf".chars() {
+            assert!(
+                type_char(&shared, &context, c, "notepad.exe").as_bool(),
+                "key {c:?} must be consumed"
+            );
+        }
+        assert_eq!(state.borrow().text, "hòa");
+        assert_eq!(state.borrow().selection_start, 3);
+        assert_eq!(state.borrow().selection_end, 3);
+        assert!(state.borrow().composition_active);
+        assert!(
+            state.borrow().selection_set_calls >= 4,
+            "each edit sets the caret to the composition end"
+        );
+        assert_eq!(lock_service(&shared).unwrap().shown(), "hòa");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn first_letter_over_partial_selection_keeps_caret_and_second_key_edits() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        state.borrow_mut().text = "xyz".into();
+        state.borrow_mut().selection_start = 1;
+        state.borrow_mut().selection_end = 3;
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "xa");
+        assert_eq!(state.borrow().selection_start, 2);
+        assert_eq!(state.borrow().selection_end, 2);
+        assert_eq!(state.borrow().composition_range.borrow().start, 1);
+        assert_eq!(state.borrow().composition_range.borrow().end, 2);
+
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "xâ");
+        assert_eq!(state.borrow().selection_start, 2);
+        assert_eq!(state.borrow().selection_end, 2);
+        assert_eq!(state.borrow().composition_range.borrow().start, 1);
+        assert_eq!(state.borrow().composition_range.borrow().end, 2);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_event_reads_config_once_across_test_and_key_phases() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        let before = shared.config.lock().unwrap().reads;
+        assert!(type_char(&shared, &context, 'h', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "h");
+        assert_eq!(
+            shared.config.lock().unwrap().reads,
+            before + 1,
+            "OnTestKeyDown and OnKeyDown for one key event must share one config read"
+        );
+
+        sev_config::save(
+            &config_path,
+            &Config {
+                backend: Backend::Tsf,
+                ..tsf_config()
+            },
+        )
+        .unwrap();
+        let before = shared.config.lock().unwrap().reads;
+        assert!(type_char(&shared, &context, 'o', "notepad.exe").as_bool());
+        assert_eq!(shared.config.lock().unwrap().reads, before + 1);
+        assert_eq!(state.borrow().text, "ho");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
     }
 
     #[test]
