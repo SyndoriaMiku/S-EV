@@ -3283,6 +3283,7 @@ name = "sev-tray"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "serde_json",
  "sev-config",
  "sev-hook",
  "sev-tsf",

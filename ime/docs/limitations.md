@@ -37,11 +37,10 @@ Verification already performed:
   the active tone key now cancels the tone and types that key literally
   (`sé` + `s` → `ses`), and closed syllables place the tone on the last vowel
   (`ddoanj` → `đoạn`, `toans` → `toán`, `hoangf` → `hoàng`, `thuyr` → `thủy`).
-  EVKey `setting.tree` compatibility was added for the app exclusion list:
-  parse `special_cases` (`vn=2`), `blacklist`, `off_vn`, `on_vn`, import into
-  S-EV, and merge current exclusions into EVKey's `special_cases` with a
-  `setting.tree.bak` backup. The parser was checked against the 99 apps in
-  `original/setting.tree` and a merge result contains the new entries.
+  EVKey `setting.tree` compatibility was added as a one-time import for the app
+  exclusion list: parse `special_cases` (`vn=2`), `blacklist`, `off_vn`,
+  `on_vn` and add those apps to S-EV; S-EV does not write EVKey's file. The
+  parser was checked against the 99 apps in `original/setting.tree`.
 - Live follow-up switched the engine to simple Telex: standalone `w` stays `w`
   (`w`, `tw`, `new` unchanged) while `aw`/`ow`/`uw` still produce `ă`/`ơ`/`ư`.
   Hook was checked in Chrome textarea, contenteditable and address-bar fields:
@@ -55,6 +54,11 @@ Verification already performed:
   System auto-start toggle were exercised. Auto-start writes
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\S-EV` with
   `"sev-tray.exe" --silent` and removes it when disabled.
+- Live UI follow-up: removed the footer config path and extra helper copy,
+  simplified **Thông tin** to name/version/update, added the press-and-drag
+  window picker (**Kéo chọn cửa sổ**, tested by dragging onto Notepad and saving
+  `notepad.exe`), and kept EVKey compatibility as a one-time **Nhập từ EVKey**
+  import. The update button was checked against GitHub's Release API.
 
 ## Hook backend (`backend: "hook"`)
 

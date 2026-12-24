@@ -468,40 +468,10 @@ impl SettingsDraft {
         Ok(())
     }
 
-    pub fn add_foreground_exclusion(&mut self, exe_name: &str) -> Result<(), SettingsError> {
-        self.add_exclusion(exe_name)
-    }
-
     pub fn remove_exclusion(&mut self, index: usize) {
         if index < self.excluded_apps.len() {
             self.excluded_apps.remove(index);
         }
-    }
-}
-
-/// History of the most recent non-tray foreground app observed while settings was open or hidden.
-#[derive(Debug, Clone, Default)]
-pub struct ForegroundTracker {
-    last: Option<String>,
-}
-
-impl ForegroundTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn observe(&mut self, app: Option<&str>) {
-        let Some(name) = app.map(str::trim).filter(|name| !name.is_empty()) else {
-            return;
-        };
-        if name.eq_ignore_ascii_case(sev_hook::TRAY_EXE_NAME) {
-            return;
-        }
-        self.last = Some(name.to_ascii_lowercase());
-    }
-
-    pub fn last_app(&self) -> Option<&str> {
-        self.last.as_deref()
     }
 }
 
@@ -590,10 +560,6 @@ impl SettingsController {
         )
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -634,50 +600,6 @@ impl SettingsController {
     }
 }
 
-/// Lowercase executable basename of the current foreground window, if readable.
-pub fn foreground_app_name() -> Option<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    use windows::core::PWSTR;
-
-    // SAFETY: reads the foreground window handle; no side effects.
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let mut process_id = 0u32;
-    // SAFETY: `process_id` is valid for writes; an invalid window yields 0.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-    if process_id == 0 {
-        return None;
-    }
-    // SAFETY: opens a limited query handle that is closed below.
-    let process =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
-    let mut path = vec![0u16; 32768];
-    let mut length = path.len() as u32;
-    // SAFETY: `path` holds `length` writable UTF-16 units.
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        )
-    };
-    // SAFETY: `process` came from OpenProcess and is closed exactly once.
-    let _ = unsafe { CloseHandle(process) };
-    result.ok()?;
-    let name = sev_hook::hook_thread::process_basename(&String::from_utf16_lossy(
-        &path[..length as usize],
-    ));
-    (!name.is_empty()).then_some(name)
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -688,9 +610,9 @@ mod tests {
     use sev_config::{Backend, Config};
 
     use super::{
-        ForegroundTracker, Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL,
-        MOD_SHIFT, MOD_WIN, SettingsController, SettingsDraft, SettingsError, parse_hotkey,
-        resolve_config_path, tooltip_detail, tray_tooltip,
+        Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+        SettingsController, SettingsDraft, SettingsError, parse_hotkey, resolve_config_path,
+        tooltip_detail, tray_tooltip,
     };
     use crate::backend::{BackendManager, BackendOps};
 
@@ -888,23 +810,6 @@ mod tests {
     }
 
     #[test]
-    fn foreground_tracker_ignores_own_tray_window_and_keeps_previous_app() {
-        let mut tracker = ForegroundTracker::new();
-        assert_eq!(tracker.last_app(), None);
-        tracker.observe(Some("Notepad.EXE"));
-        assert_eq!(tracker.last_app(), Some("notepad.exe"));
-        tracker.observe(Some("sev-tray.exe"));
-        assert_eq!(tracker.last_app(), Some("notepad.exe"));
-        tracker.observe(Some("SEV-TRAY.EXE"));
-        assert_eq!(tracker.last_app(), Some("notepad.exe"));
-        tracker.observe(None);
-        tracker.observe(Some("   "));
-        assert_eq!(tracker.last_app(), Some("notepad.exe"));
-        tracker.observe(Some("Code.EXE"));
-        assert_eq!(tracker.last_app(), Some("code.exe"));
-    }
-
-    #[test]
     fn tray_tooltip_surfaces_apply_errors_and_truncates() {
         let config = Config {
             enabled: true,
@@ -1027,7 +932,7 @@ mod tests {
         draft.add_exclusion(" Notepad.EXE ").unwrap();
         draft.add_exclusion("notepad.exe").unwrap();
         assert_eq!(draft.excluded_apps, ["notepad.exe"]);
-        draft.add_foreground_exclusion("Code.EXE").unwrap();
+        draft.add_exclusion("Code.EXE").unwrap();
         assert_eq!(draft.excluded_apps, ["notepad.exe", "code.exe"]);
         assert!(matches!(
             draft.add_exclusion(r"C:\apps\code.exe"),

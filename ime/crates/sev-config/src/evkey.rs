@@ -1,4 +1,4 @@
-//! EVKey `setting.tree` compatibility for per-application exclusions.
+//! EVKey `setting.tree` compatibility: import per-application exclusions once.
 //!
 //! EVKey stores per-application settings in a UTF-16LE tree file. An app is excluded
 //! when its `special_cases` entry disables Vietnamese (`vn=2`), or when it appears in
@@ -36,7 +36,6 @@ struct Node {
     name: String,
     value: Option<String>,
     children: Vec<Node>,
-    raw_comment: Option<String>,
 }
 
 impl Node {
@@ -45,7 +44,6 @@ impl Node {
             name: name.to_owned(),
             value: None,
             children: Vec::new(),
-            raw_comment: None,
         }
     }
 
@@ -54,7 +52,6 @@ impl Node {
             name: name.to_owned(),
             value: Some(value.to_owned()),
             children: Vec::new(),
-            raw_comment: None,
         }
     }
 }
@@ -64,21 +61,7 @@ fn parse_tree(text: &str) -> Vec<Node> {
     let mut stack: Vec<Node> = Vec::new();
     for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('#') {
-            let node = Node {
-                name: String::new(),
-                value: None,
-                children: Vec::new(),
-                raw_comment: Some(raw.to_owned()),
-            };
-            if let Some(parent) = stack.last_mut() {
-                parent.children.push(node);
-            } else {
-                roots.push(node);
-            }
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(name) = line.strip_suffix('{') {
@@ -116,22 +99,6 @@ fn parse_tree(text: &str) -> Vec<Node> {
     roots
 }
 
-fn render_tree(nodes: &[Node], depth: usize, out: &mut String) {
-    let indent = "  ".repeat(depth);
-    for node in nodes {
-        if let Some(comment) = &node.raw_comment {
-            out.push_str(comment);
-            out.push_str("\r\n");
-        } else if let Some(value) = &node.value {
-            out.push_str(&format!("{indent}{}={value}\r\n", node.name));
-        } else {
-            out.push_str(&format!("{indent}{}{{\r\n", node.name));
-            render_tree(&node.children, depth + 1, out);
-            out.push_str(&format!("{indent}}}\r\n"));
-        }
-    }
-}
-
 fn decode_key(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
@@ -154,21 +121,6 @@ fn decode_key(raw: &str) -> String {
         }
         out.push(chars[index]);
         index += 1;
-    }
-    out
-}
-
-fn encode_key(raw: &str) -> String {
-    let mut out = String::new();
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-            out.push(c);
-        } else {
-            let mut units = [0u16; 2];
-            for unit in c.encode_utf16(&mut units) {
-                out.push_str(&format!("%{unit:04X}"));
-            }
-        }
     }
     out
 }
@@ -257,59 +209,6 @@ pub fn parse_exclusions(text: &str) -> Vec<String> {
     excluded.into_iter().collect()
 }
 
-fn insert_or_update_entry(children: &mut Vec<Node>, app: &str) {
-    let key = encode_key(app);
-    if let Some(entry) = children.iter_mut().find(|node| {
-        node.value.is_none()
-            && node.raw_comment.is_none()
-            && decode_key(&node.name).eq_ignore_ascii_case(app)
-    }) {
-        if let Some(vn) = entry.children.iter_mut().find(|node| node.name == "vn") {
-            vn.value = Some("2".to_owned());
-        } else {
-            entry.children.push(Node::value("vn", "2"));
-        }
-        return;
-    }
-    let entry = Node {
-        name: key,
-        value: None,
-        children: vec![
-            Node::value("cs", "-1"),
-            Node::value("im", "-1"),
-            Node::value("me", "0"),
-            Node::value("vn", "2"),
-        ],
-        raw_comment: None,
-    };
-    children.push(entry);
-}
-
-/// Adds or updates EVKey `special_cases` entries (`vn=2`) for the given apps.
-/// Other EVKey entries and settings are preserved.
-pub fn merge_exclusions(text: &str, apps: &[String]) -> String {
-    let mut roots = parse_tree(text);
-    let normalized: Vec<String> = apps.iter().filter_map(|app| app_name(app)).collect();
-    if normalized.is_empty() {
-        let mut out = String::new();
-        render_tree(&roots, 0, &mut out);
-        return out;
-    }
-    let section_index = roots
-        .iter()
-        .position(|node| node.name == "special_cases" && node.value.is_none())
-        .unwrap_or_else(|| {
-            roots.push(Node::section("special_cases"));
-            roots.len() - 1
-        });
-    for app in &normalized {
-        insert_or_update_entry(&mut roots[section_index].children, app);
-    }
-    let mut out = String::new();
-    render_tree(&roots, 0, &mut out);
-    out
-}
-
 /// Decodes EVKey setting bytes (UTF-16LE with BOM, with UTF-8 fallback).
 pub fn decode_setting(bytes: &[u8]) -> Result<String, EvKeyError> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
@@ -323,31 +222,11 @@ pub fn decode_setting(bytes: &[u8]) -> Result<String, EvKeyError> {
     }
 }
 
-/// Encodes EVKey setting text as UTF-16LE with BOM and CRLF line endings.
-pub fn encode_setting(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
-}
-
 /// Reads excluded app basenames from an EVKey `setting.tree` file.
 pub fn load_exclusions(path: &Path) -> Result<Vec<String>, EvKeyError> {
     let bytes = std::fs::read(path)?;
     let text = decode_setting(&bytes)?;
     Ok(parse_exclusions(&text))
-}
-
-/// Writes an updated EVKey `setting.tree`, keeping a `.bak` copy of the old file.
-pub fn save_merged_exclusions(path: &Path, apps: &[String]) -> Result<(), EvKeyError> {
-    let original = std::fs::read(path)?;
-    let text = decode_setting(&original)?;
-    let updated = merge_exclusions(&text, apps);
-    let backup = path.with_extension("tree.bak");
-    std::fs::write(&backup, &original)?;
-    std::fs::write(path, encode_setting(&updated))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -391,39 +270,27 @@ special_cases{\r\n\
     }
 
     #[test]
-    fn merge_preserves_other_sections_and_updates_existing_entry() {
-        let merged = merge_exclusions(
-            SAMPLE,
-            &["afk journey.exe".to_owned(), "New App.exe".to_owned()],
-        );
-        assert!(merged.contains("MKey=6"));
-        assert!(merged.contains("  afk%0020journey.exe{\r\n"));
-        assert!(merged.contains("  new%0020app.exe{\r\n"));
-        assert!(merged.contains("    vn=2"));
-        let exclusions = parse_exclusions(&merged);
-        assert_eq!(exclusions, vec!["afk journey.exe", "new app.exe"]);
-    }
-
-    #[test]
-    fn merge_sets_vn_two_on_existing_entry_without_overwriting_other_fields() {
-        let merged = merge_exclusions(SAMPLE, &["chrome.exe".to_owned()]);
-        assert!(
-            merged.contains("  chrome.exe{\r\n    cs=-1\r\n    im=-1\r\n    me=0\r\n    vn=2\r\n")
-        );
-        assert_eq!(
-            parse_exclusions(&merged),
-            vec!["afk journey.exe", "chrome.exe"]
-        );
-    }
-
-    #[test]
-    fn round_trips_utf16le_with_bom() {
-        let bytes = encode_setting(SAMPLE);
-        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+    fn decodes_utf16le_with_bom() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in SAMPLE.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
         assert_eq!(decode_setting(&bytes).unwrap(), SAMPLE);
         assert!(matches!(
             decode_setting(&[0xFF, 0xFE, 0x00, 0xD8]),
             Err(EvKeyError::InvalidUtf16)
         ));
+    }
+
+    #[test]
+    fn reads_exclusions_from_file() {
+        let path = std::env::temp_dir().join(format!("sev-evkey-{}.tree", std::process::id()));
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in SAMPLE.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load_exclusions(&path).unwrap(), vec!["afk journey.exe"]);
+        let _ = std::fs::remove_file(path);
     }
 }

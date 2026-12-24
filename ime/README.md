@@ -151,15 +151,13 @@ and a fixed **Lưu cài đặt** button in the bottom bar.
   implemented; S-EV has this one hotkey.
 - **Ứng dụng** - executable basenames (for example `code.exe`), matched
   case-insensitively against the foreground app's `.exe` name. Excluded apps
-  receive all keys unchanged. **Thêm app hiện tại** captures the last active
-  non-tray app; you can also type a name and click **Thêm**. The same screen
-  has an **EVKey compatibility** section: it finds EVKey's `setting.tree`
-  (registered CLSID path, `EVKEY_DIR`/`EVKEY_PATH`, or standard folders),
-  shows how many apps EVKey disables (`special_cases` with `vn=2`, plus
-  `blacklist`/`off_vn`, minus `on_vn`/`vn=1`), and lets you import those apps
-  into S-EV or write S-EV's current exclusions into EVKey's `special_cases`
-  entries. The EVKey write updates/creates `vn=2` entries, keeps other EVKey
-  settings, and saves `setting.tree.bak` first.
+  receive all keys unchanged. Type a name and click **Thêm**, or press and drag
+  **Kéo chọn cửa sổ** onto another app window and release to add that window's
+  process name automatically (right-click cancels the picker). **Nhập từ EVKey**
+  is a one-time import: it finds EVKey's `setting.tree` (registered CLSID path,
+  `EVKEY_DIR`/`EVKEY_PATH`, or standard folders) and adds the apps EVKey
+  disables (`special_cases` with `vn=2`, plus `blacklist`/`off_vn`, minus
+  `on_vn`/`vn=1`) to S-EV's exclusion list. S-EV never writes EVKey's file.
 - **Lưu cài đặt** - validates input, writes `sev.json`, and applies changes.
   The tray single-click toggle, compact panel V/E button, and global hotkey only
   toggle the saved `enabled` flag; they do not save unsaved backend, exclusion,
@@ -168,11 +166,14 @@ and a fixed **Lưu cài đặt** button in the bottom bar.
   `Run` entry (`S-EV` = `"C:\path\sev-tray.exe" --silent`) so Windows login
   starts S-EV hidden in the tray without opening the settings window. The same
   screen contains TSF registration (**Đăng ký TSF (Quản trị)** /
-  **Gỡ đăng ký TSF (Quản trị)**), **Mở cài đặt bàn phím Windows**, Hook's
-  **Khởi động lại bằng quyền Administrator**, and the portable `sev.json` path.
-  The TSF helper loads `sev_tsf.dll` from the same folder and calls its COM
-  registration entry points; Windows shows a UAC prompt. The `sev.json` file
-  still stays beside the tray executable.
+  **Gỡ đăng ký TSF (Quản trị)**), **Mở cài đặt bàn phím Windows**, and Hook's
+  **Khởi động lại bằng quyền Administrator**. The TSF helper loads `sev_tsf.dll`
+  from the same folder and calls its COM registration entry points; Windows
+  shows a UAC prompt.
+- **Thông tin** - shows the S-EV name, version, and **Cập nhật phiên bản**. The
+  update button checks the latest GitHub Release, downloads its portable zip,
+  and restarts the tray after replacing `sev-tray.exe` and `sev_tsf.dll` in the
+  current folder.
 
 Config example:
 
@@ -220,8 +221,9 @@ and refuses to save until you fix or delete the corrupt file.
   `thuowngf` → `thường`, `toans` → `toán`). The engine now follows **simple
   Telex** (standalone `w` stays `w`; `aw`/`ow`/`uw` still shape vowels). Tray
   E/V icon state, single-click toggle, double-click settings, right-click
-  compact panel, the hotkey checkbox/key UI, and auto-start Run-key
-  registration were exercised locally. The remaining manual matrix (Word,
+  compact panel, the hotkey checkbox/key UI, auto-start Run-key registration,
+  the window-drag app picker, the one-time EVKey import, and the GitHub release
+  update check were exercised locally. The remaining manual matrix (Word,
   browser and search suggestions, VS Code IntelliSense, Windows Terminal,
   Notepad TSF typing, excluded apps, repeated Backspace, user-reported
   Edge/Chrome Hook Backspace double-delete, and final TSF register/unregister

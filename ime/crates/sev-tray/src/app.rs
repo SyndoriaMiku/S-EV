@@ -1,6 +1,7 @@
 //! Tray icon, settings window, and runtime wiring.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui;
@@ -15,14 +16,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::backend::{BackendManager, BackendOps, SystemOps};
+use crate::picker::{self, PickerOutcome};
 use crate::settings::{
-    ForegroundTracker, HotkeyApi, HotkeyController, SettingsController, SettingsDraft,
-    SystemHotkeyApi, foreground_app_name, resolve_config_path, tooltip_detail, tray_tooltip,
+    HotkeyApi, HotkeyController, SettingsController, SettingsDraft, SystemHotkeyApi,
+    resolve_config_path, tooltip_detail, tray_tooltip,
 };
 use crate::single_instance::{
     InstanceBackend, RestartOutcome, SingleInstance, TrayInstance, WindowsInstanceBackend,
 };
 use crate::tsf_admin::{self, SystemTsfAdmin, TsfAdminAction, TsfAdminOps, TsfState};
+use crate::update::{self, UpdateOutcome};
 
 const TRAY_ICON_V: &[u8] = include_bytes!("../assets/tray-v.rgba");
 const TRAY_ICON_E: &[u8] = include_bytes!("../assets/tray-e.rgba");
@@ -248,14 +251,12 @@ fn surface<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
-fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.label(
         egui::RichText::new(title)
             .font(display_font(27.0))
             .color(TEXT),
     );
-    ui.add_space(2.0);
-    ui.label(egui::RichText::new(subtitle).size(13.0).color(MUTED));
     ui.add_space(14.0);
 }
 
@@ -861,7 +862,6 @@ struct TrayApp {
     hotkeys: HotkeyController<SystemHotkeyApi>,
     hotkey_events: std::sync::mpsc::Receiver<()>,
     instance: TrayInstance,
-    foreground: ForegroundTracker,
     exe: PathBuf,
     tsf_admin: SystemTsfAdmin,
     tsf_state: TsfState,
@@ -879,6 +879,10 @@ struct TrayApp {
     hide_frames: u8,
     section: SettingsSection,
     evkey_path: Option<PathBuf>,
+    picker_rx: Option<Receiver<PickerOutcome>>,
+    update_rx: Option<Receiver<UpdateOutcome>>,
+    update_message: Option<String>,
+    update_error: bool,
     error: Option<String>,
     status: Option<String>,
 }
@@ -914,9 +918,7 @@ impl TrayApp {
                 *draft = SettingsDraft::from_config(&config);
                 *error = None;
                 let notice = backend.take_notice();
-                *status = Some(
-                    notice.unwrap_or_else(|| format!("Saved {}", controller.path().display())),
-                );
+                *status = Some(notice.unwrap_or_else(|| "Đã lưu cài đặt".to_owned()));
                 Some(config)
             }
             Err(err) => {
@@ -1117,6 +1119,100 @@ impl TrayApp {
         self.tsf_state = self.tsf_admin.state();
         let config = self.controller.config().clone();
         self.update_tooltip(&config);
+    }
+
+    fn start_picker(&mut self) {
+        if self.picker_rx.is_none() {
+            self.picker_rx = Some(picker::start());
+            self.error = None;
+        }
+    }
+
+    fn poll_picker(&mut self) {
+        let received = match self.picker_rx.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(outcome) => Some(Some(outcome)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match received {
+            None => {}
+            Some(None) => {
+                self.picker_rx = None;
+                self.error = Some("Bộ chọn cửa sổ đã dừng.".to_owned());
+            }
+            Some(Some(outcome)) => {
+                self.picker_rx = None;
+                match outcome {
+                    PickerOutcome::Picked(name) => {
+                        if let Err(err) = self.draft.add_exclusion(&name) {
+                            self.error = Some(err.to_string());
+                        } else {
+                            self.error = None;
+                        }
+                    }
+                    PickerOutcome::Cancelled => {}
+                    PickerOutcome::Failed(message) => self.error = Some(message),
+                }
+            }
+        }
+    }
+
+    fn start_update(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.update_rx = Some(receiver);
+        self.update_message = Some("Đang kiểm tra bản cập nhật...".to_owned());
+        self.update_error = false;
+        let exe = self.exe.clone();
+        std::thread::spawn(move || {
+            let outcome = update::run(env!("CARGO_PKG_VERSION"), &exe);
+            let _ = sender.send(outcome);
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let received = match self.update_rx.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(outcome) => Some(Some(outcome)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match received {
+            None => {}
+            Some(None) => {
+                self.update_rx = None;
+                self.update_error = true;
+                self.update_message = Some("Tiến trình cập nhật đã dừng bất thường.".to_owned());
+            }
+            Some(Some(outcome)) => {
+                self.update_rx = None;
+                match outcome {
+                    UpdateOutcome::UpToDate(tag) => {
+                        self.update_error = false;
+                        self.update_message =
+                            Some(format!("Bạn đang dùng phiên bản mới nhất ({tag})."));
+                    }
+                    UpdateOutcome::Error(error) => {
+                        self.update_error = true;
+                        self.update_message = Some(format!("Không cập nhật được: {error}"));
+                    }
+                    UpdateOutcome::Restarting => {
+                        self.update_error = false;
+                        self.update_message =
+                            Some("Đang khởi động lại để hoàn tất cập nhật...".to_owned());
+                        self.shutdown = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
@@ -1373,18 +1469,23 @@ impl TrayApp {
         let mut restart = false;
         let mut open_keyboard = false;
         let mut tsf_action = None;
+        let mut start_picker = false;
+        let mut start_update = false;
+        let picking = self.picker_rx.is_some();
+        let updating = self.update_rx.is_some();
         {
             let Self {
                 controller,
                 draft,
                 backend,
                 hotkeys,
-                foreground,
                 error,
                 status,
                 tsf_state,
                 section,
                 evkey_path,
+                update_message,
+                update_error,
                 ..
             } = self;
 
@@ -1460,23 +1561,13 @@ impl TrayApp {
                         .inner_margin(egui::Margin::symmetric(22, 10)),
                 )
                 .show(root_ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Cấu hình: {}",
-                                controller.path().display()
-                            ))
-                            .size(11.5)
-                            .color(MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_sized([132.0, 34.0], primary_button("Lưu cài đặt"))
-                                .clicked()
-                            {
-                                save = true;
-                            }
-                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized([132.0, 34.0], primary_button("Lưu cài đặt"))
+                            .clicked()
+                        {
+                            save = true;
+                        }
                     });
                 });
 
@@ -1523,16 +1614,12 @@ impl TrayApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match *section {
                             SettingsSection::Overview => {
-                                section_heading(
-                                    ui,
-                                    SettingsSection::Overview.label(),
-                                    "Telex cho Windows 64-bit. Chọn một cơ chế và dùng ngay.",
-                                );
+                                section_heading(ui, SettingsSection::Overview.label());
                                 surface(ui, |ui| {
                                     toggle_row(
                                         ui,
                                         "Bật gõ tiếng Việt",
-                                        "Tắt để gõ tiếng Anh hoàn toàn. Phím tắt toàn cục cũng bật/tắt mục này.",
+                                        "",
                                         &mut draft.enabled,
                                     );
                                 });
@@ -1550,81 +1637,21 @@ impl TrayApp {
                                 key_value_row(ui, "Cơ chế đang chạy", active);
                                 ui.add_space(4.0);
                                 key_value_row(ui, "Phím tắt toàn cục", registered);
-                                ui.add_space(24.0);
-                                group_title(ui, "Cơ chế đang chọn");
-                                ui.add_space(4.0);
-                                match draft.backend {
-                                    Backend::Hook => {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Hook bắt phím ở mức hệ thống trong tray, không cần đăng ký TSF.",
-                                            )
-                                            .size(13.0)
-                                            .color(TEXT),
-                                        );
-                                        ui.add_space(4.0);
-                                        muted_note(
-                                            ui,
-                                            "Để gõ trong ứng dụng Administrator, khởi động lại tray bằng quyền Administrator ở mục Hệ thống.",
-                                        );
-                                    }
-                                    Backend::Tsf => {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "TSF là text service tích hợp vào Windows.",
-                                            )
-                                            .size(13.0)
-                                            .color(TEXT),
-                                        );
-                                        ui.add_space(4.0);
-                                        muted_note(
-                                            ui,
-                                            "Cần đăng ký TSF, thêm S-EV Vietnamese trong bàn phím Windows và chọn S-EV. Chỉ một cơ chế chạy tại một thời điểm.",
-                                        );
-                                    }
-                                }
                             }
                             SettingsSection::Hotkeys => {
-                                section_heading(
-                                    ui,
-                                    SettingsSection::Hotkeys.label(),
-                                    "Phím tắt toàn cục để chuyển nhanh giữa gõ tiếng Việt và tiếng Anh.",
-                                );
+                                section_heading(ui, SettingsSection::Hotkeys.label());
                                 surface(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new("Phím chuyển E/V")
                                             .font(strong_font(14.5))
                                             .color(TEXT),
                                     );
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Phím tắt để chuyển qua lại giữa 2 chế độ gõ tiếng Anh và gõ tiếng Việt.",
-                                        )
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    );
-                                    ui.add_space(12.0);
+                                    ui.add_space(10.0);
                                     hotkey_editor(ui, &mut draft.toggle_hotkey);
                                 });
-                                ui.add_space(10.0);
-                                muted_note(
-                                    ui,
-                                    "Chữ hoặc số cần ít nhất một phím Ctrl/Shift/Alt/Win; F1–F24 dùng một mình được. Để trống nếu không muốn dùng phím tắt. Bấm Lưu cài đặt để áp dụng.",
-                                );
-                                ui.add_space(22.0);
-                                let registered = hotkeys
-                                    .current()
-                                    .map_or("Không có", |hotkey| hotkey.label.as_str());
-                                group_title(ui, "Đang đăng ký");
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(registered).size(13.0).color(TEXT));
                             }
                             SettingsSection::Apps => {
-                                section_heading(
-                                    ui,
-                                    SettingsSection::Apps.label(),
-                                    "Ứng dụng dưới đây nhận phím nguyên văn, không qua S-EV.",
-                                );
+                                section_heading(ui, SettingsSection::Apps.label());
                                 group_title(ui, "Đang loại trừ");
                                 ui.add_space(6.0);
                                 let mut remove_index = None;
@@ -1668,12 +1695,7 @@ impl TrayApp {
                                 }
                                 ui.add_space(16.0);
                                 group_title(ui, "Thêm ứng dụng");
-                                ui.add_space(4.0);
-                                muted_note(
-                                    ui,
-                                    "Nhập tên file .exe, ví dụ chrome.exe hoặc notepad.exe.",
-                                );
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 let mut add = false;
                                 ui.horizontal(|ui| {
                                     let response = ui.add(
@@ -1696,143 +1718,80 @@ impl TrayApp {
                                     }
                                 }
                                 ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(secondary_button("Thêm app hiện tại")).clicked() {
-                                        match foreground.last_app().map(str::to_owned) {
-                                            Some(name) => match draft.add_foreground_exclusion(&name)
-                                            {
-                                                Ok(()) => *error = None,
-                                                Err(err) => *error = Some(err.to_string()),
-                                            },
-                                            None => {
-                                                *error = Some(
-                                                    "No previously active app is available yet. Switch to the app you want to exclude, then return here."
-                                                        .to_owned(),
-                                                )
-                                            }
-                                        }
+                                ui.horizontal_wrapped(|ui| {
+                                    let pick_button = ui.add_enabled(
+                                        !picking,
+                                        secondary_button("Kéo chọn cửa sổ"),
+                                    );
+                                    if pick_button.is_pointer_button_down_on() && !picking {
+                                        start_picker = true;
                                     }
-                                    if let Some(app) = foreground.last_app() {
-                                        muted_note(ui, &format!("Vừa hoạt động: {app}"));
-                                    }
-                                });
-                                ui.add_space(22.0);
-                                group_title(ui, "Tương thích EVKey");
-                                ui.add_space(4.0);
-                                if let Some(path) = evkey_path.as_deref() {
-                                    match sev_config::evkey::load_exclusions(path) {
-                                        Ok(evkey_apps) => {
-                                            muted_note(
-                                                ui,
-                                                &format!(
-                                                    "Tìm thấy {} — {} ứng dụng đang tắt tiếng Việt (vn=2).",
-                                                    path.display(),
-                                                    evkey_apps.len()
-                                                ),
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                if ui
-                                                    .add(secondary_button("Nhập từ EVKey"))
-                                                    .clicked()
-                                                {
-                                                    let before = draft.excluded_apps.len();
-                                                    *error = None;
-                                                    for app in &evkey_apps {
-                                                        if let Err(err) = draft.add_exclusion(app) {
-                                                            *error = Some(err.to_string());
-                                                            break;
-                                                        }
+                                    let evkey_button =
+                                        ui.add(secondary_button("Nhập từ EVKey"));
+                                    let evkey_hover = evkey_path
+                                        .as_deref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| {
+                                            "Không tìm thấy setting.tree của EVKey.".to_owned()
+                                        });
+                                    if evkey_button.on_hover_text(evkey_hover).clicked() {
+                                        *error = None;
+                                        let loaded = match evkey_path.as_deref() {
+                                            Some(path) => sev_config::evkey::load_exclusions(path)
+                                                .map_err(|err| {
+                                                    format!(
+                                                        "Không đọc được setting.tree của EVKey: {err}"
+                                                    )
+                                                }),
+                                            None => Err(
+                                                "Không tìm thấy setting.tree của EVKey.".to_owned()
+                                            ),
+                                        };
+                                        match loaded {
+                                            Ok(evkey_apps) => {
+                                                let before = draft.excluded_apps.len();
+                                                for app in &evkey_apps {
+                                                    if let Err(err) = draft.add_exclusion(app) {
+                                                        *error = Some(err.to_string());
+                                                        break;
                                                     }
-                                                    let added = draft
-                                                        .excluded_apps
-                                                        .len()
-                                                        .saturating_sub(before);
+                                                }
+                                                if error.is_none() {
                                                     *status = Some(format!(
-                                                        "Đã nhập {added} ứng dụng từ EVKey. Bấm Lưu cài đặt để áp dụng."
+                                                        "Đã nhập {} ứng dụng từ EVKey. Bấm Lưu cài đặt để áp dụng.",
+                                                        draft
+                                                            .excluded_apps
+                                                            .len()
+                                                            .saturating_sub(before)
                                                     ));
                                                 }
-                                                if ui
-                                                    .add(secondary_button(
-                                                        "Ghi danh sách hiện tại sang EVKey",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    if draft.excluded_apps.is_empty() {
-                                                        *error = Some(
-                                                            "Chưa có ứng dụng nào để ghi sang EVKey."
-                                                                .to_owned(),
-                                                        );
-                                                        *status = None;
-                                                    } else {
-                                                        match sev_config::evkey::save_merged_exclusions(
-                                                            path,
-                                                            &draft.excluded_apps,
-                                                        ) {
-                                                            Ok(()) => {
-                                                                *error = None;
-                                                                *status = Some(format!(
-                                                                    "Đã ghi {} ứng dụng sang EVKey (sao lưu setting.tree.bak).",
-                                                                    draft.excluded_apps.len()
-                                                                ));
-                                                            }
-                                                            Err(err) => {
-                                                                *error = Some(format!(
-                                                                    "Không ghi được setting.tree của EVKey: {err}"
-                                                                ));
-                                                                *status = None;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                            ui.add_space(6.0);
-                                            muted_note(
-                                                ui,
-                                                "Nhập thêm các app EVKey đang tắt vào danh sách S-EV. Ghi cập nhật special_cases trong setting.tree và giữ bản sao lưu setting.tree.bak; nên đóng EVKey trước khi ghi.",
-                                            );
-                                        }
-                                        Err(err) => {
-                                            muted_note(
-                                                ui,
-                                                &format!(
-                                                    "Không đọc được {}: {err}",
-                                                    path.display()
-                                                ),
-                                            );
+                                            }
+                                            Err(err) => *error = Some(err),
                                         }
                                     }
-                                } else {
-                                    muted_note(
-                                        ui,
-                                        "Không tìm thấy setting.tree của EVKey. Đặt biến EVKEY_DIR hoặc EVKEY_SETTING nếu EVKey cài ở vị trí khác.",
-                                    );
-                                }
+                                    if picking {
+                                        muted_note(
+                                            ui,
+                                            "Đang chọn cửa sổ — thả chuột lên ứng dụng, chuột phải để hủy.",
+                                        );
+                                    }
+                                });
                             }
                             SettingsSection::System => {
-                                section_heading(
-                                    ui,
-                                    SettingsSection::System.label(),
-                                    "Khởi động cùng Windows, đăng ký TSF, quyền Administrator và tệp cấu hình portable.",
-                                );
+                                section_heading(ui, SettingsSection::System.label());
                                 group_title(ui, "Khởi động");
                                 ui.add_space(6.0);
                                 surface(ui, |ui| {
                                     toggle_row(
                                         ui,
                                         "Khởi động cùng Windows",
-                                        "Chạy ẩn trong tray khi đăng nhập Windows, không mở bảng cài đặt.",
+                                        "",
                                         &mut draft.start_with_windows,
                                     );
                                 });
-                                ui.add_space(6.0);
-                                muted_note(
-                                    ui,
-                                    "S-EV ghi mục S-EV vào HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run với tham số --silent. Bấm Lưu cài đặt để áp dụng.",
-                                );
                                 ui.add_space(22.0);
                                 group_title(ui, "Text Services Framework (TSF)");
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 let (state_text, state_color) =
                                     match (tsf_state.registered, tsf_state.enabled) {
                                         (false, _) => ("Chưa đăng ký", MUTED),
@@ -1879,86 +1838,68 @@ impl TrayApp {
                                         open_keyboard = true;
                                     }
                                 });
-                                ui.add_space(8.0);
-                                muted_note(
-                                    ui,
-                                    "Windows sẽ hỏi UAC. Giữ nguyên vị trí sev_tsf.dll sau khi đăng ký. Trong Windows Settings, thêm và bật S-EV Vietnamese dưới English (United States) rồi chọn S-EV.",
-                                );
-                                ui.add_space(24.0);
+                                ui.add_space(22.0);
                                 group_title(ui, "Hook và quyền Administrator");
-                                ui.add_space(4.0);
-                                muted_note(
-                                    ui,
-                                    "Hook chỉ gõ được vào ứng dụng Administrator khi tray cũng chạy Administrator. Windows sẽ hỏi UAC.",
-                                );
-                                ui.add_space(8.0);
-                                if controller.restart_elevated_available() {
-                                    if ui
-                                        .add(secondary_button(
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_enabled(
+                                        controller.restart_elevated_available(),
+                                        secondary_button(
                                             "Khởi động lại bằng quyền Administrator",
-                                        ))
-                                        .clicked()
-                                    {
-                                        restart = true;
-                                    }
-                                } else {
-                                    muted_note(ui, "Khả dụng khi cơ chế đã lưu là Hook.");
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    restart = true;
                                 }
-                                ui.add_space(24.0);
-                                group_title(ui, "Tệp cấu hình");
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(controller.path().display().to_string())
-                                        .monospace()
-                                        .size(12.5)
-                                        .color(TEXT),
-                                );
-                                ui.add_space(4.0);
-                                muted_note(
-                                    ui,
-                                    "sev.json nằm cạnh sev-tray.exe; thư mục phải ghi được. Nếu lưu thất bại, cấu hình cũ được giữ nguyên.",
-                                );
                             }
                             SettingsSection::About => {
-                                section_heading(
-                                    ui,
-                                    SettingsSection::About.label(),
-                                    "Bộ gõ Tiếng Việt Telex cho Windows 64-bit.",
-                                );
-                                group_title(ui, "S-EV");
-                                ui.add_space(4.0);
-                                muted_note(
-                                    ui,
-                                    &format!(
-                                        "Phiên bản {} — viết bằng Rust, giao diện tham khảo EVKey.",
-                                        env!("CARGO_PKG_VERSION")
-                                    ),
-                                );
-                                ui.add_space(20.0);
-                                group_title(ui, "Điểm chính");
-                                ui.add_space(6.0);
-                                for line in [
-                                    "Telex đơn giản: w đứng riêng giữ nguyên w; aw/ow/uw tạo ă/ơ/ư. Phím dấu và phím mũ/móc gõ trước hoặc sau phụ âm cuối.",
-                                    "Đặt dấu kiểu cũ: hòa, thúy, khỏe; âm tiết đóng đặt dấu ở nguyên âm cuối: đoạn, toán.",
-                                    "Hai cơ chế Hook và TSF, chỉ một cơ chế chạy tại một thời điểm.",
-                                    "Loại trừ theo ứng dụng .exe, nhập và ghi danh sách tương thích setting.tree của EVKey.",
-                                    "Phím tắt toàn cục tùy chọn và cấu hình portable sev.json cạnh sev-tray.exe.",
-                                ] {
+                                section_heading(ui, SettingsSection::About.label());
+                                surface(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new(line).size(13.0).color(TEXT),
+                                        egui::RichText::new("S-EV")
+                                            .font(display_font(30.0))
+                                            .color(TEXT),
                                     );
-                                    ui.add_space(7.0);
-                                }
-                                ui.add_space(14.0);
-                                group_title(ui, "Dùng chung với bộ gõ khác");
-                                ui.add_space(4.0);
-                                muted_note(
-                                    ui,
-                                    "Chỉ chọn một bộ gõ tại một thời điểm. Tắt các bộ gõ khác như EVKey khi đang dùng S-EV, đặc biệt khi cả hai cùng đăng ký dưới English (United States).",
-                                );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Phiên bản {}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(14.0)
+                                        .color(MUTED),
+                                    );
+                                    ui.add_space(16.0);
+                                    let label = if updating {
+                                        "Đang cập nhật..."
+                                    } else {
+                                        "Cập nhật phiên bản"
+                                    };
+                                    if ui
+                                        .add_enabled(!updating, primary_button(label))
+                                        .clicked()
+                                    {
+                                        start_update = true;
+                                    }
+                                    if let Some(message) = update_message.as_deref() {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            egui::RichText::new(message).size(12.5).color(
+                                                if *update_error { DANGER } else { MUTED },
+                                            ),
+                                        );
+                                    }
+                                });
                             }
                         });
                 });
+        }
+        if start_picker {
+            self.start_picker();
+        }
+        if start_update {
+            self.start_update();
         }
         if save {
             self.save_draft();
@@ -1977,7 +1918,8 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.foreground.observe(foreground_app_name().as_deref());
+        self.poll_picker();
+        self.poll_update(ctx);
         self.handle_tray_events(ctx);
         self.handle_hotkey_events();
         if self.focus_delay > 0 {
@@ -2056,7 +1998,6 @@ pub fn run() -> Result<(), String> {
         hotkeys,
         hotkey_events,
         instance,
-        foreground: ForegroundTracker::new(),
         exe,
         tsf_admin,
         tsf_state,
@@ -2074,6 +2015,10 @@ pub fn run() -> Result<(), String> {
         hide_frames: 3,
         section: SettingsSection::default(),
         evkey_path: crate::evkey::find_setting_path(),
+        picker_rx: None,
+        update_rx: None,
+        update_message: None,
+        update_error: false,
         error: None,
         status: None,
     };
