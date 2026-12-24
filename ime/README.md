@@ -44,10 +44,12 @@ cargo build --workspace --release --target x86_64-pc-windows-msvc
 5. Closing the settings window hides it to the tray; use **Exit** in the tray
    menu to quit. Only one tray instance runs per Windows session.
 
-Hook only processes keys when the foreground app's keyboard layout is English
-or Vietnamese and is not an IME. Other keyboard layouts and active IMEs pass
-keys through unchanged and reset S-EV's word buffer. Ctrl/Alt/Win shortcuts are
-never swallowed, and mouse clicks end the current word.
+Hook only processes keys when the foreground app's keyboard layout primary
+language is English or Vietnamese. Other layouts pass keys through unchanged
+and reset S-EV's word buffer. Disable other TSF IMEs (including EVKey) while
+using Hook; the language check cannot detect a second TSF TIP registered under
+English (United States). Ctrl/Alt/Win shortcuts are never swallowed, and mouse
+clicks end the current word.
 
 ## TSF mode: fixed-path installation and HKLM registration
 
@@ -179,8 +181,10 @@ and refuses to save until you fix or delete the corrupt file.
   state, so apps with selected inline suggestions, raw-input games, or
   anti-cheat checks may mishandle or ignore its edits. See
   [`docs/limitations.md`](docs/limitations.md) for details.
-- **Hook** only supports non-IME English or Vietnamese keyboard layouts; other
-  layouts and other IMEs pass through.
+- **Hook** only supports English or Vietnamese keyboard layouts; other layouts
+  pass through. Disable other TSF IMEs (for example EVKey) while using Hook,
+  because a second TSF TIP registered under English (United States) is not
+  distinguishable from the layout alone.
 - **Hook and elevated apps** require the tray itself to be elevated through
   UAC. **TSF** requires Administrator registration, a fixed DLL path, and
   selecting S-EV in Windows keyboard settings.

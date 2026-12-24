@@ -41,11 +41,14 @@ Verification already performed:
 
 ### Keyboard layouts and other IMEs
 
-- Hook checks the foreground window's keyboard layout. It only translates keys
+- Hook checks the foreground window's keyboard layout and only translates keys
   when the layout's primary language is English (`0x09`) or Vietnamese
-  (`0x2A`) and the layout is not an IME (`ImmIsIME`). Any other layout, or an
-  active third-party IME, makes Hook pass keys through and clear its word
+  (`0x2A`). Any other layout makes Hook pass keys through and clear its word
   state. Language switching is not handled as a word boundary translation.
+  Do not run another TSF IME (such as EVKey) while using Hook: on Windows 11
+  `ImmIsIME` returned TRUE for the standard US layout (`0x04090409`) on the
+  development machine, so Hook does not use that API and cannot detect a
+  second TSF TIP registered under English (United States).
 - Keys are translated with `ToUnicodeEx` using the foreground thread's layout.
   Modifier/chord checks read async key state (`GetAsyncKeyState`, plus
   `LLKHF_ALTDOWN` for Alt) and build an explicit 256-byte keyboard-state buffer
