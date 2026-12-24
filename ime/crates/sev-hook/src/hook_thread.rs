@@ -21,17 +21,17 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::Ime::ImmIsIME;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, GetKeyboardState, INPUT, INPUT_0, INPUT_KEYBOARD,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, ToUnicodeEx,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RWIN,
+    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN,
+    KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
 };
 use windows::core::PWSTR;
 
@@ -56,6 +56,162 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
+/// Periodic re-arm interval. Windows removes a low-level hook whose callback exceeds its
+/// timeout without notifying the process; the watchdog probes/reinstalls on this interval.
+pub const HOOK_REARM_INTERVAL_MS: u32 = 30_000;
+
+/// Modifier state captured for one physical key event from async key state and flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierState {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub caps_lock: bool,
+    pub caps_down: bool,
+}
+
+impl ModifierState {
+    pub fn chord(&self) -> bool {
+        self.ctrl || self.alt || self.win
+    }
+
+    /// Explicit 256-byte keyboard state for `ToUnicodeEx`, including Shift/Ctrl/Alt,
+    /// CapsLock toggle/down, and therefore AltGr (Ctrl+Alt).
+    pub fn keyboard_state(&self) -> [u8; 256] {
+        let mut state = [0u8; 256];
+        let mut down = |vks: &[VIRTUAL_KEY]| {
+            for vk in vks {
+                state[vk.0 as usize] |= 0x80;
+            }
+        };
+        if self.shift {
+            down(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]);
+        }
+        if self.ctrl {
+            down(&[VK_CONTROL, VK_LCONTROL, VK_RCONTROL]);
+        }
+        if self.alt {
+            down(&[VK_MENU, VK_LMENU, VK_RMENU]);
+        }
+        if self.caps_lock {
+            state[VK_CAPITAL.0 as usize] |= 0x01;
+        }
+        if self.caps_down {
+            state[VK_CAPITAL.0 as usize] |= 0x80;
+        }
+        state
+    }
+}
+
+fn any_down(mut is_down: impl FnMut(u16) -> bool, keys: &[u16]) -> bool {
+    keys.iter().any(|&vk| is_down(vk))
+}
+
+/// Builds modifier state from an injected key-state query, CapsLock toggle/down, and
+/// `LLKHF_ALTDOWN`. Pure so tests never read live keyboard state.
+pub fn detect_modifiers(
+    mut is_down: impl FnMut(u16) -> bool,
+    caps_lock: bool,
+    caps_down: bool,
+    altdown: bool,
+) -> ModifierState {
+    let ctrl = any_down(&mut is_down, &[VK_CONTROL.0, VK_LCONTROL.0, VK_RCONTROL.0]);
+    let alt_key = any_down(&mut is_down, &[VK_MENU.0, VK_LMENU.0, VK_RMENU.0]);
+    let shift = any_down(&mut is_down, &[VK_SHIFT.0, VK_LSHIFT.0, VK_RSHIFT.0]);
+    let win = any_down(&mut is_down, &[VK_LWIN.0, VK_RWIN.0]);
+    ModifierState {
+        ctrl,
+        alt: alt_key || altdown,
+        shift,
+        win,
+        caps_lock,
+        caps_down,
+    }
+}
+
+/// Re-installs hooks on demand and reports removal/reinstall failures. Injectable closures
+/// keep the state machine testable without installing live hooks.
+pub struct HookWatchdog<H: Copy> {
+    keyboard: Option<H>,
+    mouse: Option<H>,
+    degraded: bool,
+}
+
+impl<H: Copy> HookWatchdog<H> {
+    pub fn new(keyboard: H, mouse: H) -> Self {
+        Self {
+            keyboard: Some(keyboard),
+            mouse: Some(mouse),
+            degraded: false,
+        }
+    }
+
+    pub fn keyboard(&self) -> Option<H> {
+        self.keyboard
+    }
+
+    pub fn mouse(&self) -> Option<H> {
+        self.mouse
+    }
+
+    fn rearm_one(
+        slot: &mut Option<H>,
+        unhook: &mut impl FnMut(H) -> bool,
+        install: &mut impl FnMut() -> Result<H, u32>,
+    ) -> (bool, Option<u32>) {
+        let was_removed = match slot.take() {
+            Some(handle) => !unhook(handle),
+            None => false,
+        };
+        match install() {
+            Ok(handle) => {
+                *slot = Some(handle);
+                (was_removed, None)
+            }
+            Err(code) => {
+                *slot = None;
+                (was_removed, Some(code))
+            }
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        mut unhook: impl FnMut(H) -> bool,
+        mut install_keyboard: impl FnMut() -> Result<H, u32>,
+        mut install_mouse: impl FnMut() -> Result<H, u32>,
+    ) -> Option<String> {
+        let (keyboard_removed, keyboard_error) =
+            Self::rearm_one(&mut self.keyboard, &mut unhook, &mut install_keyboard);
+        let (mouse_removed, mouse_error) =
+            Self::rearm_one(&mut self.mouse, &mut unhook, &mut install_mouse);
+        let mut failures = Vec::new();
+        if let Some(code) = keyboard_error {
+            failures.push(format!("keyboard error {code}"));
+        }
+        if let Some(code) = mouse_error {
+            failures.push(format!("mouse error {code}"));
+        }
+        if !failures.is_empty() {
+            self.degraded = true;
+            return Some(format!(
+                "S-EV could not re-register the low-level hook ({}); will retry.",
+                failures.join(", ")
+            ));
+        }
+        let recovered = self.degraded;
+        self.degraded = false;
+        if keyboard_removed || mouse_removed {
+            Some("Windows removed the S-EV low-level hook; S-EV re-registered it.".to_owned())
+        } else if recovered {
+            Some("S-EV re-registered the low-level hook after a previous failure.".to_owned())
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     engine: Engine,
@@ -79,6 +235,15 @@ pub struct HookController {
 
 impl HookController {
     pub fn start(config: Arc<RwLock<Config>>) -> Result<Self, HookError> {
+        Self::start_with_notice(config, |_| {})
+    }
+
+    /// Starts the hooks and invokes `notice` for user-visible watchdog notices
+    /// (Windows removed the hook or re-registration failed).
+    pub fn start_with_notice<F>(config: Arc<RwLock<Config>>, notice: F) -> Result<Self, HookError>
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
         let exclusive = CONTROLLER_LOCK
             .lock()
             .map_err(|_| HookError::Thread("controller lock poisoned".into()))?;
@@ -90,10 +255,11 @@ impl HookController {
             .map_err(|err| HookError::Thread(err.to_string()))?;
         set_shared(config, request_tx);
 
+        let notice: Arc<dyn Fn(String) + Send + Sync> = Arc::new(notice);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let hook = match thread::Builder::new()
             .name("sev-hook".into())
-            .spawn(move || hook_thread(ready_tx))
+            .spawn(move || hook_thread(ready_tx, notice))
         {
             Ok(hook) => hook,
             Err(err) => {
@@ -164,7 +330,10 @@ fn stop_worker(worker: JoinHandle<()>) {
     let _ = worker.join();
 }
 
-fn hook_thread(ready: mpsc::SyncSender<Result<u32, HookError>>) {
+fn hook_thread(
+    ready: mpsc::SyncSender<Result<u32, HookError>>,
+    notice: Arc<dyn Fn(String) + Send + Sync>,
+) {
     // SAFETY: returns the calling thread's id; no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
     // SAFETY: a null module name returns the executable's module handle.
@@ -188,24 +357,58 @@ fn hook_thread(ready: mpsc::SyncSender<Result<u32, HookError>>) {
             return;
         }
     };
+    let mut watchdog = HookWatchdog::new(keyboard, mouse);
     // Force the message queue into existence before reporting ready, otherwise a WM_QUIT posted
     // right after `start` returns would be dropped and `stop` would block forever.
     let mut message = MSG::default();
     // SAFETY: `message` is valid for writes; PM_NOREMOVE leaves the queue unchanged.
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
     if ready.send(Ok(thread_id)).is_ok() {
+        // SAFETY: null hwnd posts WM_TIMER to this thread's queue; timer id 0 allocates one.
+        let timer_id = unsafe { SetTimer(None, 0, HOOK_REARM_INTERVAL_MS, None) };
         loop {
             // SAFETY: `message` is valid; this thread owns its message queue.
             let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
             if result.0 <= 0 {
                 break;
             }
+            if message.message == WM_TIMER && timer_id != 0 {
+                if let Some(notice_text) = watchdog.tick(
+                    // SAFETY: handle came from SetWindowsHookExW on this thread; failure
+                    // means Windows already removed it or the handle is no longer valid.
+                    |handle| unsafe { UnhookWindowsHookEx(handle) }.is_ok(),
+                    // SAFETY: installs the low-level keyboard callback on this message-loop thread.
+                    || {
+                        unsafe {
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_callback), module, 0)
+                        }
+                        .map_err(|error| error.code().0 as u32)
+                    },
+                    // SAFETY: installs the low-level mouse callback on this message-loop thread.
+                    || {
+                        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_callback), module, 0) }
+                            .map_err(|error| error.code().0 as u32)
+                    },
+                ) {
+                    notice(notice_text);
+                }
+            }
+        }
+        if timer_id != 0 {
+            // SAFETY: timer_id was returned by SetTimer on this thread.
+            let _ = unsafe { KillTimer(None, timer_id) };
         }
     }
-    // SAFETY: both handles were returned by SetWindowsHookExW on this thread.
-    unsafe {
-        let _ = UnhookWindowsHookEx(mouse);
-        let _ = UnhookWindowsHookEx(keyboard);
+    // SAFETY: handles came from SetWindowsHookExW on this thread (or the watchdog).
+    if let Some(handle) = watchdog.mouse() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(handle);
+        }
+    }
+    if let Some(handle) = watchdog.keyboard() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(handle);
+        }
     }
     if let Ok(mut state) = ENGINE.lock() {
         state.engine.reset();
@@ -262,24 +465,21 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
             let foreground_changed = state.last_window != Some(window);
             state.last_window = Some(window);
 
-            let modifier_held = [
-                VK_CONTROL,
-                VK_LCONTROL,
-                VK_RCONTROL,
-                VK_MENU,
-                VK_LMENU,
-                VK_RMENU,
-                VK_LWIN,
-                VK_RWIN,
-            ]
-            .iter()
-            // SAFETY: reads the async key state table; no side effects.
-            .any(|vk| unsafe { GetKeyState(vk.0 as i32) } < 0);
+            let modifier_state = detect_modifiers(
+                // SAFETY: reads the async key state table; no side effects.
+                |vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
+                // SAFETY: low bit of VK_CAPITAL is the toggle state; high bit is key-down.
+                unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0,
+                // SAFETY: reads the async key state table; no side effects.
+                unsafe { GetAsyncKeyState(VK_CAPITAL.0 as i32) } < 0,
+                hook.flags.0 & LLKHF_ALTDOWN.0 != 0,
+            );
+            let modifier_held = modifier_state.chord();
             let active = telex_active_now(window);
             let (translated, reliable) = if key_up || modifier_held || !active {
                 (None, true)
             } else {
-                translate(hook.vkCode, hook.scanCode, window)
+                translate(hook.vkCode, hook.scanCode, window, &modifier_state)
             };
             let event = KeyEvent {
                 vk: hook.vkCode,
@@ -380,7 +580,7 @@ impl Foreground for Win32Foreground {
 
 /// Keyboard event for one layout character: `(char, reliable)`. Unreliable means another IME or an
 /// unsupported layout is active, so the caller must pass through and reset.
-fn translate(vk: u32, scan: u32, window: isize) -> (Option<char>, bool) {
+fn translate(vk: u32, scan: u32, window: isize, modifiers: &ModifierState) -> (Option<char>, bool) {
     let hwnd = HWND(window as *mut c_void);
     // SAFETY: an invalid window yields thread id 0, and the layout call tolerates that.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
@@ -391,11 +591,7 @@ fn translate(vk: u32, scan: u32, window: isize) -> (Option<char>, bool) {
     if !is_supported_layout(lang_id) || unsafe { ImmIsIME(layout) }.as_bool() {
         return (None, false);
     }
-    let mut state = [0u8; 256];
-    // SAFETY: `state` is a valid 256-byte keyboard state buffer.
-    if unsafe { GetKeyboardState(&mut state) }.is_err() {
-        return (None, false);
-    }
+    let state = modifiers.keyboard_state();
     let mut units = [0u16; 8];
     // SAFETY: `units` is writable and `state` holds 256 bytes, as ToUnicodeEx requires.
     let count = unsafe { ToUnicodeEx(vk, scan, &state, &mut units, 0, Some(layout)) };
@@ -539,8 +735,122 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{edit_inputs, is_supported_layout, process_basename, with_state};
+    use std::cell::Cell;
+
+    use super::{
+        HookWatchdog, ModifierState, detect_modifiers, edit_inputs, is_supported_layout,
+        process_basename, with_state,
+    };
     use crate::edit_diff::edit_diff;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    };
+
+    #[test]
+    fn modifier_chord_uses_injected_async_key_state_and_alt_flag() {
+        let down = |pressed: &[u16], vk: u16| pressed.contains(&vk);
+        let ctrl = detect_modifiers(|vk| down(&[VK_LCONTROL.0], vk), false, false, false);
+        assert!(ctrl.ctrl && ctrl.chord());
+        let win = detect_modifiers(|vk| down(&[VK_RWIN.0], vk), false, false, false);
+        assert!(win.win && win.chord());
+        let alt_flag = detect_modifiers(|_| false, false, false, true);
+        assert!(alt_flag.alt && alt_flag.chord());
+        let alt_key = detect_modifiers(|vk| down(&[VK_RMENU.0], vk), false, false, false);
+        assert!(alt_key.alt && alt_key.chord());
+        let shift = detect_modifiers(|vk| down(&[VK_LSHIFT.0], vk), false, false, false);
+        assert!(shift.shift);
+        assert!(!shift.chord(), "Shift alone is not a shortcut chord");
+        let none = detect_modifiers(|_| false, false, false, false);
+        assert!(!none.ctrl && !none.alt && !none.win && !none.shift && !none.chord());
+    }
+
+    #[test]
+    fn keyboard_state_buffer_sets_shift_ctrl_alt_caps_and_altgr_bits() {
+        let state = ModifierState {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            win: false,
+            caps_lock: true,
+            caps_down: false,
+        }
+        .keyboard_state();
+        for vk in [VK_SHIFT, VK_LSHIFT, VK_RSHIFT] {
+            assert_eq!(state[vk.0 as usize], 0x80, "shift bit for {vk:?}");
+        }
+        for vk in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
+            assert_eq!(state[vk.0 as usize], 0x80, "ctrl bit for {vk:?}");
+        }
+        for vk in [VK_MENU, VK_LMENU, VK_RMENU] {
+            assert_eq!(state[vk.0 as usize], 0x80, "alt/AltGr bit for {vk:?}");
+        }
+        assert_eq!(state[VK_CAPITAL.0 as usize], 0x01, "caps toggle bit");
+        assert_eq!(state[0], 0);
+        let caps_down = ModifierState {
+            caps_lock: true,
+            caps_down: true,
+            ..Default::default()
+        }
+        .keyboard_state();
+        assert_eq!(caps_down[VK_CAPITAL.0 as usize], 0x81);
+    }
+
+    fn next_handle(cell: &Cell<u32>) -> impl FnMut() -> Result<u32, u32> + '_ {
+        move || {
+            cell.set(cell.get() + 1);
+            Ok(cell.get())
+        }
+    }
+
+    #[test]
+    fn watchdog_rearms_active_hooks_without_notice() {
+        let mut watchdog = HookWatchdog::new(10u32, 20u32);
+        let keyboard = Cell::new(100u32);
+        let mouse = Cell::new(200u32);
+        let notice = watchdog.tick(|_| true, next_handle(&keyboard), next_handle(&mouse));
+        assert_eq!(notice, None);
+        assert_eq!(watchdog.keyboard(), Some(101));
+        assert_eq!(watchdog.mouse(), Some(201));
+    }
+
+    #[test]
+    fn watchdog_reports_when_windows_removed_a_hook_and_re_registers_it() {
+        let mut watchdog = HookWatchdog::new(10u32, 20u32);
+        let keyboard = Cell::new(100u32);
+        let mouse = Cell::new(200u32);
+        let notice = watchdog
+            .tick(
+                |handle| handle != 10,
+                next_handle(&keyboard),
+                next_handle(&mouse),
+            )
+            .expect("removed hook must be reported");
+        assert!(notice.contains("removed"));
+        assert!(notice.contains("re-registered"));
+        assert_eq!(watchdog.keyboard(), Some(101));
+        assert_eq!(watchdog.mouse(), Some(201));
+    }
+
+    #[test]
+    fn watchdog_reports_reinstall_failure_and_recovery() {
+        let mut watchdog = HookWatchdog::new(10u32, 20u32);
+        let notice = watchdog
+            .tick(|_| true, || Err(5), || Ok(21))
+            .expect("reinstall failure must be reported");
+        assert!(notice.contains("could not re-register"));
+        assert!(notice.contains('5'));
+        assert_eq!(watchdog.keyboard(), None);
+        assert_eq!(watchdog.mouse(), Some(21));
+
+        let notice = watchdog
+            .tick(|_| true, || Ok(11), || Ok(31))
+            .expect("recovery from failure must be reported");
+        assert!(notice.contains("previous failure"));
+        assert_eq!(watchdog.keyboard(), Some(11));
+        assert_eq!(watchdog.mouse(), Some(31));
+        assert_eq!(watchdog.tick(|_| true, || Ok(12), || Ok(32)), None);
+    }
 
     #[derive(Default)]
     struct Word {
