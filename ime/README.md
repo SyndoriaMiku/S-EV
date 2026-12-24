@@ -55,30 +55,27 @@ TSF requires an elevated registration and is **not portable after
 registration**. Windows stores the absolute path of `sev_tsf.dll` in
 `HKLM\Software\Classes\CLSID\{8f6c5e20-4e9a-4e7b-9f1c-3d2a1b7c9e01}\InprocServer32`,
 so the DLL must stay at that path until it is unregistered. Registration is
-machine-wide and needs Administrator rights.
+machine-wide and needs Administrator rights. Like EVKey, S-EV registers its
+keyboard entry under **English (United States)**, so you do not need to add
+`vi-VN`.
 
 1. Choose a permanent folder and copy both `sev-tray.exe` and `sev_tsf.dll`
    into it. The folder must remain writable by the user who runs the tray,
-   because the tray saves `sev.json` there; otherwise run the tray elevated
-   whenever settings must be saved. Do not move or delete the DLL while it is
-   registered.
-2. Open an **elevated** Command Prompt or PowerShell and register the x64 DLL
-   with the 64-bit `regsvr32.exe`:
-
-   ```powershell
-   C:\Windows\System32\regsvr32.exe "C:\path\to\sev_tsf.dll"
-   ```
-
-   Registration calls the DLL's `DllRegisterServer` entry point. It refuses to
-   run unless the process is already elevated (it never prompts for UAC or
-   elevates itself), and it fails before writing if S-EV keys already exist in
-   HKLM or a legacy HKCU S-EV CLSID key exists. The tray does not register or
-   unregister the DLL itself.
+   because the tray saves `sev.json` there. Do not move or delete the DLL while
+   it is registered.
+2. Register the TSF DLL with the **Register TSF (Administrator)** button in
+   tray settings and approve the UAC prompt. The tray launches an elevated
+   helper that loads `sev_tsf.dll` from its own folder and calls its
+   `DllRegisterServer` entry point. (Alternatively, from an **elevated** prompt
+   run `C:\Windows\System32\regsvr32.exe "C:\path\to\sev_tsf.dll"`.) Registration
+   fails before writing if S-EV keys already exist in HKLM or a legacy HKCU
+   S-EV CLSID key exists.
 3. In Windows, open **Settings > Time & language > Language & region >
-   Keyboards** (menu names vary slightly by Windows version). If Vietnamese
-   (`vi-VN`) is not in your language list, add it. Then add or enable **S-EV**
-   and switch to it with `Win+Space` or the taskbar. The registered S-EV profile
-   is initially disabled. When you select TSF as the backend and S-EV is not yet
+   Keyboards / language options for English (United States)** (menu names vary
+   slightly by Windows version). Click **Add a keyboard** and choose **S-EV
+   Vietnamese** if it is not already listed, then switch to it with `Win+Space`
+   or the taskbar. The registered profile is initially disabled, so you must
+   add/enable it once. When you select TSF as the backend and S-EV is not yet
    enabled, the tray shows a notice and tries to open Windows keyboard settings
    (`ms-settings:keyboard`).
 4. In the tray settings choose backend **TSF**, keep **Enable Vietnamese
@@ -93,20 +90,18 @@ machine-wide and needs Administrator rights.
 ### Removing TSF registration
 
 1. Exit the tray, then close documents/apps that use S-EV.
-2. From an **elevated** prompt, unregister the DLL at its installed path:
-
-   ```powershell
-   C:\Windows\System32\regsvr32.exe /u "C:\path\to\sev_tsf.dll"
-   ```
+2. Click **Unregister TSF (Administrator)** in tray settings and approve the
+   UAC prompt (or from an **elevated** prompt run
+   `C:\Windows\System32\regsvr32.exe /u "C:\path\to\sev_tsf.dll"`).
 
    Unregistration calls `DllUnregisterServer`. It removes the S-EV TSF profile
    and keyboard category, the HKLM CLSID tree (including `InprocServer32`), and
    any legacy HKCU S-EV CLSID key. It needs an elevated process. It runs all
    cleanup steps even if one fails and reports the first error; if an error is
    shown, re-run the command elevated and check that the entries are gone.
-3. Remove S-EV from Windows keyboard settings and, if you added Vietnamese only
-   for S-EV, remove that language/keyboard entry manually; unregistration does
-   not edit your user language list.
+3. Remove **S-EV Vietnamese** manually from Windows keyboard settings if it
+   remains listed; unregistration does not edit your user keyboard/language
+   list.
 4. Only after successful unregistration, delete the folder if desired.
    Unregistration does not delete `sev.json` or `sev.json.bak`.
 
@@ -139,7 +134,7 @@ The settings window contains:
   a letter, digit, or `F1`-`F24`. Letters and digits need a modifier; function
   keys may be used alone. Unsupported keys and duplicate modifiers are
   rejected. A hotkey already owned by another program is reported and the
-  previous registration is kept.
+  previous registration is restored when possible.
 - **Excluded apps** - executable basenames (for example `code.exe`), matched
   case-insensitively against the foreground app's `.exe` name. Excluded apps
   receive all keys unchanged. **Add foreground app** captures the last active
@@ -151,6 +146,11 @@ The settings window contains:
 - **Open Windows keyboard settings** - opens `ms-settings:keyboard` from the
   settings window at any time. When TSF is selected but S-EV is not enabled,
   that notice is also shown in the tray tooltip (even if the window is hidden).
+- **Register TSF (Administrator) / Unregister TSF (Administrator)** - runs an
+  explicit elevated helper on `sev-tray.exe` that loads `sev_tsf.dll` from the
+  same folder and calls its COM registration entry points; Windows shows a UAC
+  prompt. The buttons show the current TSF registration/enablement state. The
+  `sev.json` file still stays beside the tray executable.
 
 Config example:
 

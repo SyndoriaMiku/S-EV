@@ -36,12 +36,13 @@ pub type TsfResult<T> = std::result::Result<T, TsfError>;
 
 /// Stable production CLSID for the S-EV TSF text input processor.
 pub(crate) const TIP_CLSID: u128 = 0x8f6c5e20_4e9a_4e7b_9f1c_3d2a1b7c9e01;
-/// Stable production TSF profile GUID for the vi-VN S-EV input processor.
+/// Stable production TSF profile GUID for the en-US S-EV Vietnamese input processor.
 pub(crate) const TIP_PROFILE: u128 = 0xa3d9c8e4_2b7f_4c61_9d25_7e8f1a6b4c02;
-/// vi-VN; the profile is installed disabled so the user enables it in Windows Settings.
-pub(crate) const LANGID_VI_VN: u16 = 0x042A;
+/// en-US; like EVKey, the keyboard entry lives under English (United States), so no vi-VN
+/// language/keyboard needs to be added. The profile is installed disabled for the user to enable.
+pub(crate) const LANGID_EN_US: u16 = 0x0409;
 /// Display name shown in Windows keyboard settings.
-pub(crate) const TIP_DESCRIPTION: &str = "S-EV";
+pub(crate) const TIP_DESCRIPTION: &str = "S-EV Vietnamese";
 
 /// A failed registration step: which step failed and its HRESULT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +326,7 @@ impl RegistrationSystem for RealSystem {
         com("RegisterProfile", unsafe {
             profiles.RegisterProfile(
                 &tip_clsid(),
-                LANGID_VI_VN,
+                LANGID_EN_US,
                 &tip_profile(),
                 &desc,
                 &icon,
@@ -350,7 +351,7 @@ impl RegistrationSystem for RealSystem {
         let profiles = self.create_profile_manager()?;
         // SAFETY: GUID pointers outlive the call; COM is initialized.
         com("UnregisterProfile", unsafe {
-            profiles.UnregisterProfile(&tip_clsid(), LANGID_VI_VN, &tip_profile(), 0)
+            profiles.UnregisterProfile(&tip_clsid(), LANGID_EN_US, &tip_profile(), 0)
         })
     }
 
@@ -565,7 +566,7 @@ fn tip_enabled_inner() -> bool {
     let found = unsafe {
         profiles.GetProfile(
             TF_PROFILETYPE_INPUTPROCESSOR,
-            LANGID_VI_VN,
+            LANGID_EN_US,
             &tip_clsid(),
             &tip_profile(),
             HKL::default(),
@@ -1011,8 +1012,8 @@ mod tests {
 
     #[test]
     fn production_tip_identifiers_are_stable_and_distinct() {
-        assert_eq!(LANGID_VI_VN, 0x042A);
-        assert_eq!(TIP_DESCRIPTION, "S-EV");
+        assert_eq!(LANGID_EN_US, 0x0409);
+        assert_eq!(TIP_DESCRIPTION, "S-EV Vietnamese");
         assert_ne!(TIP_CLSID, TIP_PROFILE);
         assert_eq!(
             clsid_registry_subkey(),

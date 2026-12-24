@@ -17,6 +17,7 @@ use crate::settings::{
 use crate::single_instance::{
     InstanceBackend, RestartOutcome, SingleInstance, TrayInstance, WindowsInstanceBackend,
 };
+use crate::tsf_admin::{self, SystemTsfAdmin, TsfAdminAction, TsfAdminOps, TsfState};
 
 const MENU_SETTINGS: &str = "sev-open-settings";
 const MENU_TOGGLE: &str = "sev-toggle-input";
@@ -206,6 +207,8 @@ struct TrayApp {
     instance: TrayInstance,
     foreground: ForegroundTracker,
     exe: PathBuf,
+    tsf_admin: SystemTsfAdmin,
+    tsf_state: TsfState,
     tray: Option<TrayIcon>,
     menu_ids: MenuIds,
     window_visible: bool,
@@ -341,9 +344,23 @@ impl TrayApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
+        self.tsf_state = self.tsf_admin.state();
         self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn perform_tsf_admin_action(&mut self, action: TsfAdminAction) {
+        match tsf_admin::perform_action(&mut self.tsf_admin, action) {
+            Ok(message) => {
+                self.error = None;
+                self.status = Some(message);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self.tsf_state = self.tsf_admin.state();
+        let config = self.controller.config().clone();
+        self.update_tooltip(&config);
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
@@ -396,6 +413,7 @@ impl TrayApp {
         let mut save = false;
         let mut restart = false;
         let mut open_keyboard = false;
+        let mut tsf_action = None;
         {
             let Self {
                 controller,
@@ -405,6 +423,7 @@ impl TrayApp {
                 foreground,
                 error,
                 status,
+                tsf_state,
                 ..
             } = self;
             egui::CentralPanel::default().show(root_ui, |ui| {
@@ -511,6 +530,32 @@ impl TrayApp {
                 if ui.button("Open Windows keyboard settings").clicked() {
                     open_keyboard = true;
                 }
+                ui.separator();
+                ui.label("TSF text service registration");
+                ui.label(format!("TSF status: {}", tsf_admin::state_label(*tsf_state)));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !tsf_state.registered,
+                            egui::Button::new("Register TSF (Administrator)"),
+                        )
+                        .clicked()
+                    {
+                        tsf_action = Some(TsfAdminAction::Register);
+                    }
+                    if ui
+                        .add_enabled(
+                            tsf_state.registered,
+                            egui::Button::new("Unregister TSF (Administrator)"),
+                        )
+                        .clicked()
+                    {
+                        tsf_action = Some(TsfAdminAction::Unregister);
+                    }
+                });
+                ui.label(
+                    "Windows shows a UAC prompt. Keep sev_tsf.dll in this folder after registration.",
+                );
                 if controller.restart_elevated_available() {
                     ui.separator();
                     ui.label(
@@ -531,6 +576,9 @@ impl TrayApp {
         }
         if open_keyboard {
             open_keyboard_settings_action(&mut self.backend, &mut self.error, &mut self.status);
+        }
+        if let Some(action) = tsf_action {
+            self.perform_tsf_admin_action(action);
         }
     }
 }
@@ -572,6 +620,8 @@ pub fn run() -> Result<(), String> {
     let (hotkey_api, hotkey_events) = SystemHotkeyApi::new();
     let hotkeys = HotkeyController::new(hotkey_api);
     let backend = BackendManager::new(SystemOps::new());
+    let mut tsf_admin = SystemTsfAdmin::new(exe.clone());
+    let tsf_state = tsf_admin.state();
     let mut app = TrayApp {
         controller,
         draft,
@@ -581,6 +631,8 @@ pub fn run() -> Result<(), String> {
         instance,
         foreground: ForegroundTracker::new(),
         exe,
+        tsf_admin,
+        tsf_state,
         tray: None,
         menu_ids: MenuIds::default(),
         window_visible: false,

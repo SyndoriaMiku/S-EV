@@ -31,7 +31,7 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-pub const TSF_NOT_ENABLED_ACTION: &str = "TSF mode selected, but the S-EV keyboard (TIP) is not enabled. Open Windows Settings > Time & language > Language & region > Keyboards, add or enable S-EV, then switch to S-EV.";
+pub const TSF_NOT_ENABLED_ACTION: &str = "TSF mode selected, but the S-EV Vietnamese keyboard is not enabled. Open Windows Settings > Time & language > Language & region > Keyboards, add/enable S-EV Vietnamese under English (United States), then switch to S-EV.";
 
 /// OS-facing backend operations. Fake implementations are used in tests.
 pub trait BackendOps {

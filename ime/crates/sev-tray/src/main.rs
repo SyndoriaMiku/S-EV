@@ -4,8 +4,19 @@ mod app;
 mod backend;
 mod settings;
 mod single_instance;
+mod tsf_admin;
 
 fn main() {
+    if let Some(action) = std::env::args()
+        .nth(1)
+        .and_then(|arg| tsf_admin::TsfAdminAction::parse_arg(&arg))
+    {
+        if let Err(error) = tsf_admin::run_tsf_helper(action) {
+            report_error(&error);
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = app::run() {
         report_error(&error);
     }

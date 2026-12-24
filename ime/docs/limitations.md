@@ -121,19 +121,23 @@ Verification already performed:
   keys already exist; it never overwrites them.
 - Registration stores the absolute path of the loaded `sev_tsf.dll` in
   `HKLM\Software\Classes\CLSID\{8f6c5e20-4e9a-4e7b-9f1c-3d2a1b7c9e01}\InprocServer32`
-  and registers TSF profile `{a3d9c8e4-2b7f-4c61-9d25-7e8f1a6b4c02}` (`vi-VN`,
-  LANGID `0x042A`, display name `S-EV`, registered disabled) plus the
-  `GUID_TFCAT_TIP_KEYBOARD` category. Moving, renaming, or deleting the DLL
-  after registration leaves every TSF client pointing at a missing path; update
-  or remove the registration first.
-- The tray has no register/unregister button or installer; registration and
-  removal happen through the DLL's `DllRegisterServer`/`DllUnregisterServer`
-  exports (for example elevated 64-bit `regsvr32 sev_tsf.dll` and
-  `regsvr32 /u sev_tsf.dll`). That `regsvr32` path with the production release
-  DLL has not been manually exercised; Task 1 used a temporary helper and probe
-  DLL. Unregistration runs every cleanup step (category, profile, TIP key,
-  CLSID tree, legacy HKCU CLSID) and surfaces the first failure. It does not
-  edit the user's Windows language/keyboard list or delete `sev.json`.
+  and registers TSF profile `{a3d9c8e4-2b7f-4c61-9d25-7e8f1a6b4c02}` (`en-US`,
+  LANGID `0x0409`, display name `S-EV Vietnamese`, registered disabled) plus
+  the `GUID_TFCAT_TIP_KEYBOARD` category. Like EVKey, the keyboard entry lives
+  under English (United States), so no `vi-VN` language/keyboard is required.
+  Moving, renaming, or deleting the DLL after registration leaves every TSF
+  client pointing at a missing path; update or remove the registration first.
+- Tray settings have explicit **Register TSF (Administrator)** and **Unregister
+  TSF (Administrator)** buttons. They launch an elevated helper (`sev-tray.exe
+  --tsf-register`/`--tsf-unregister`) that loads the sibling `sev_tsf.dll` and
+  calls `DllRegisterServer`/`DllUnregisterServer`; UAC cancellation leaves the
+  tray running. There is still no installer or auto-start. Manual elevated
+  `regsvr32` and `regsvr32 /u` remain alternatives, and the tray's elevated
+  helper path with the production release DLL has not been live-exercised;
+  Task 1 used a temporary probe DLL. Unregistration runs every cleanup step
+  (category, profile, TIP key, CLSID tree, legacy HKCU CLSID) and surfaces the
+  first failure. It does not edit the user's Windows language/keyboard list or
+  delete `sev.json`.
 - Registration uses rollback for keys/profile/category created by the failing
   attempt: profile and category unregistration run when attempted, and only
   keys proven newly created by that attempt are deleted. It is not a registry
@@ -264,20 +268,24 @@ verified until checked.
    - Click an app-owned inline suggestion/selection before typing/Backspace to
      observe the known Hook limitation; verify no crash or double Backspace.
 3. **TSF mode**
-   - From an elevated prompt with the release DLL in its fixed folder, run
-     elevated `regsvr32 sev_tsf.dll`; verify success and S-EV appears in
-     Windows keyboard settings; add/enable Vietnamese/S-EV as needed.
-   - Select S-EV in Windows and TSF in the tray; verify typing, underlined
-     composition rendering, Backspace exactly once, boundaries, focus/mouse
-     selection changes, switching apps, and config reload.
+   - With the release DLL in its fixed folder, click **Register TSF
+     (Administrator)** in tray settings (or run elevated `regsvr32
+     sev_tsf.dll`); verify UAC, success, and that **S-EV Vietnamese** appears
+     under English (United States) in Windows keyboard settings. Add/enable it
+     there; no `vi-VN` entry should be needed. Also test UAC cancel via the
+     button.
+   - Select S-EV Vietnamese in Windows and TSF in the tray; verify typing,
+     underlined composition rendering, Backspace exactly once, boundaries,
+     focus/mouse selection changes, switching apps, and config reload.
    - Repeat in ordinary and elevated Notepad, Word, browser address/search
      suggestions, VS Code IntelliSense, and Windows Terminal; verify excluded
      app passes through and other IMEs/layouts do not conflict.
    - Verify Hook stops when switching to TSF and TSF stops when switching back
      or disabling; restart apps only if needed.
-   - Unregister with elevated `regsvr32 /u sev_tsf.dll`; verify HKLM
-     CLSID/TSF entries are gone, S-EV disappears from keyboard settings after
-     manual language/keyboard cleanup, and no legacy HKCU key remains.
+   - Click **Unregister TSF (Administrator)** (or run elevated `regsvr32 /u
+     sev_tsf.dll`); verify HKLM CLSID/TSF entries are gone, **S-EV Vietnamese**
+     disappears from keyboard settings after manual keyboard cleanup, and no
+     legacy HKCU key remains.
 4. **Release artifacts**
    - Confirm the built release `sev-tray.exe` and `sev_tsf.dll` work in a clean
      folder (and that TSF is registered from the final fixed path, not a moved
