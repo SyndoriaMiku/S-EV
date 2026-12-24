@@ -176,12 +176,38 @@ impl<A: HotkeyApi> HotkeyController<A> {
         }
     }
 
+    /// Applies a saved hotkey. A configured value that fails to parse is treated as unset
+    /// and returned as a non-fatal diagnostic; registration failure stays an error.
+    pub fn apply_configured(&mut self, input: Option<&str>) -> Result<Option<String>, HotkeyError> {
+        let trimmed = input.map(str::trim).filter(|text| !text.is_empty());
+        let Some(text) = trimmed else {
+            self.apply_desired(None)?;
+            return Ok(None);
+        };
+        match parse_hotkey(text) {
+            Ok(_) => {
+                self.apply(Some(text))?;
+                Ok(None)
+            }
+            Err(error) => {
+                self.apply_desired(None)?;
+                Ok(Some(format!(
+                    "Saved toggle hotkey {text:?} is invalid and was treated as unset: {error}"
+                )))
+            }
+        }
+    }
+
     pub fn apply(&mut self, input: Option<&str>) -> Result<(), HotkeyError> {
         let trimmed = input.map(str::trim).filter(|text| !text.is_empty());
         let desired = match trimmed {
             Some(text) => Some(parse_hotkey(text)?),
             None => None,
         };
+        self.apply_desired(desired)
+    }
+
+    fn apply_desired(&mut self, desired: Option<Hotkey>) -> Result<(), HotkeyError> {
         if desired == self.current {
             return Ok(());
         }
@@ -448,10 +474,6 @@ impl SettingsDraft {
             self.excluded_apps.remove(index);
         }
     }
-
-    pub fn toggle_enabled(&mut self) {
-        self.enabled = !self.enabled;
-    }
 }
 
 /// History of the most recent non-tray foreground app observed while settings was open or hidden.
@@ -480,7 +502,8 @@ impl ForegroundTracker {
     }
 }
 
-/// Tray tooltip text; includes a short error indicator when an apply failed while hidden.
+/// Tray tooltip text; includes a short error/status indicator when an apply failed or a
+/// notice needs to stay visible while the settings window is hidden.
 pub fn tray_tooltip(config: &Config, error: Option<&str>) -> String {
     let backend = match config.backend {
         Backend::Hook => "Hook",
@@ -501,6 +524,14 @@ pub fn tray_tooltip(config: &Config, error: Option<&str>) -> String {
     }
 }
 
+/// Picks the detail appended to the tray tooltip: an error wins over a status notice.
+pub fn tooltip_detail<'a>(error: Option<&'a str>, status: Option<&'a str>) -> Option<&'a str> {
+    error
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| status.map(str::trim).filter(|text| !text.is_empty()))
+}
+
 pub struct SettingsController {
     path: PathBuf,
     config: Config,
@@ -508,6 +539,40 @@ pub struct SettingsController {
 }
 
 impl SettingsController {
+    fn commit_candidate<F>(
+        &mut self,
+        candidate: Config,
+        mut apply: F,
+    ) -> Result<Config, SettingsError>
+    where
+        F: FnMut(&Config) -> Result<(), String>,
+    {
+        sev_config::save(&self.path, &candidate).map_err(SettingsError::Save)?;
+        match apply(&candidate) {
+            Ok(()) => {
+                self.config = candidate.clone();
+                Ok(candidate)
+            }
+            Err(message) => {
+                let save_result =
+                    sev_config::save(&self.path, &self.config).map_err(SettingsError::Save);
+                let apply_result = apply(&self.config).map_err(SettingsError::Apply);
+                match (save_result, apply_result) {
+                    (Ok(()), Ok(())) => Err(SettingsError::Apply(message)),
+                    (Err(save), Ok(())) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous config failed: {save}"
+                    ))),
+                    (Ok(()), Err(apply)) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous backend failed: {apply}"
+                    ))),
+                    (Err(save), Err(apply)) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous config failed: {save}; restoring previous backend failed: {apply}"
+                    ))),
+                }
+            }
+        }
+    }
+
     pub fn open(path: PathBuf) -> (Self, SettingsDraft, Option<String>) {
         let loaded = sev_config::load(&path);
         let draft = SettingsDraft::from_config(&loaded.config);
@@ -540,41 +605,16 @@ impl SettingsController {
         self.config.backend == Backend::Hook
     }
 
-    pub fn commit<F>(
-        &mut self,
-        draft: &SettingsDraft,
-        mut apply: F,
-    ) -> Result<Config, SettingsError>
+    pub fn commit<F>(&mut self, draft: &SettingsDraft, apply: F) -> Result<Config, SettingsError>
     where
         F: FnMut(&Config) -> Result<(), String>,
     {
         let candidate = draft.to_config()?;
-        sev_config::save(&self.path, &candidate).map_err(SettingsError::Save)?;
-        match apply(&candidate) {
-            Ok(()) => {
-                self.config = candidate.clone();
-                Ok(candidate)
-            }
-            Err(message) => {
-                let save_result =
-                    sev_config::save(&self.path, &self.config).map_err(SettingsError::Save);
-                let apply_result = apply(&self.config).map_err(SettingsError::Apply);
-                match (save_result, apply_result) {
-                    (Ok(()), Ok(())) => Err(SettingsError::Apply(message)),
-                    (Err(save), Ok(())) => Err(SettingsError::Apply(format!(
-                        "{message}; restoring previous config failed: {save}"
-                    ))),
-                    (Ok(()), Err(apply)) => Err(SettingsError::Apply(format!(
-                        "{message}; restoring previous backend failed: {apply}"
-                    ))),
-                    (Err(save), Err(apply)) => Err(SettingsError::Apply(format!(
-                        "{message}; restoring previous config failed: {save}; restoring previous backend failed: {apply}"
-                    ))),
-                }
-            }
-        }
+        self.commit_candidate(candidate, apply)
     }
 
+    /// Toggles only the saved enabled flag; unsaved draft edits (backend, exclusions,
+    /// hotkey) are preserved in the draft and are not saved or applied.
     pub fn toggle_enabled<F>(
         &mut self,
         draft: &mut SettingsDraft,
@@ -583,10 +623,10 @@ impl SettingsController {
     where
         F: FnMut(&Config) -> Result<(), String>,
     {
-        let mut next = draft.clone();
-        next.toggle_enabled();
-        let config = self.commit(&next, apply)?;
-        *draft = SettingsDraft::from_config(&config);
+        let mut candidate = self.config.clone();
+        candidate.enabled = !candidate.enabled;
+        let config = self.commit_candidate(candidate, apply)?;
+        draft.enabled = config.enabled;
         Ok(config)
     }
 }
@@ -647,7 +687,7 @@ mod tests {
     use super::{
         ForegroundTracker, Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL,
         MOD_SHIFT, MOD_WIN, SettingsController, SettingsDraft, SettingsError, parse_hotkey,
-        resolve_config_path, tray_tooltip,
+        resolve_config_path, tooltip_detail, tray_tooltip,
     };
     use crate::backend::{BackendManager, BackendOps};
 
@@ -1259,6 +1299,90 @@ mod tests {
             !controller.restart_elevated_available(),
             "unsaved draft must not enable restart"
         );
+    }
+
+    #[test]
+    fn toggle_enabled_only_commits_saved_enabled_and_preserves_unsaved_draft() {
+        let dir = test_dir("toggle_preserves_draft");
+        let path = dir.join("sev.json");
+        sev_config::save(
+            &path,
+            &Config {
+                enabled: true,
+                backend: Backend::Hook,
+                excluded_apps: vec!["notepad.exe".into()],
+                toggle_hotkey: Some("Ctrl+Shift+V".into()),
+            },
+        )
+        .unwrap();
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.backend = Backend::Tsf;
+        draft.toggle_hotkey = "Alt+F8".into();
+        draft.excluded_apps = vec!["code.exe".into()];
+        draft.new_exclusion = "vim.exe".into();
+
+        let saved = controller
+            .toggle_enabled(&mut draft, |config| {
+                assert_eq!(config.backend, Backend::Hook);
+                assert_eq!(config.toggle_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+                assert_eq!(config.excluded_apps, ["notepad.exe"]);
+                assert!(!config.enabled);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!saved.enabled);
+        let disk = sev_config::load(&path).config;
+        assert!(!disk.enabled);
+        assert_eq!(disk.backend, Backend::Hook);
+        assert_eq!(disk.toggle_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+        assert_eq!(disk.excluded_apps, ["notepad.exe"]);
+
+        assert_eq!(draft.backend, Backend::Tsf);
+        assert_eq!(draft.toggle_hotkey, "Alt+F8");
+        assert_eq!(draft.excluded_apps, ["code.exe"]);
+        assert_eq!(draft.new_exclusion, "vim.exe");
+        assert!(!draft.enabled, "only enabled is mirrored into the draft");
+    }
+
+    #[test]
+    fn invalid_configured_hotkey_is_diagnostic_and_clears_registration() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply_configured(Some("Ctrl+Shift+V")).unwrap();
+        assert!(!calls.borrow().is_empty());
+        let diagnostic = controller
+            .apply_configured(Some("Ctrl+Ctrl+V"))
+            .unwrap()
+            .expect("invalid saved hotkey must produce a diagnostic");
+        assert!(diagnostic.contains("invalid"));
+        assert!(diagnostic.contains("Ctrl+Ctrl+V"));
+        assert_eq!(controller.current(), None);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["register:Ctrl+Shift+V", "unregister"]
+        );
+        assert!(controller.apply_configured(Some("")).unwrap().is_none());
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["register:Ctrl+Shift+V", "unregister"],
+            "empty/None stays unset without extra calls"
+        );
+    }
+
+    #[test]
+    fn tooltip_detail_surfaces_status_notice_when_no_error() {
+        let config = Config {
+            backend: Backend::Tsf,
+            ..Default::default()
+        };
+        let notice = "TSF mode selected, but the S-EV keyboard (TIP) is not enabled.";
+        let detail = tooltip_detail(None, Some(notice));
+        assert_eq!(detail, Some(notice));
+        let tooltip = tray_tooltip(&config, detail);
+        assert!(tooltip.contains("TSF mode selected"));
+        assert_eq!(tooltip_detail(Some("  "), Some("notice")), Some("notice"));
+        assert_eq!(tooltip_detail(Some("error"), Some("notice")), Some("error"));
     }
 
     #[test]

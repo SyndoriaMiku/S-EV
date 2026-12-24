@@ -41,6 +41,9 @@ pub trait BackendOps {
     fn stop_tsf(&mut self) -> Result<(), BackendError>;
     fn tip_enabled(&mut self) -> bool;
     fn open_keyboard_settings(&mut self) -> Result<(), BackendError>;
+    fn take_hook_notice(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub struct BackendManager<O: BackendOps = SystemOps> {
@@ -65,7 +68,11 @@ impl<O: BackendOps> BackendManager<O> {
     }
 
     pub fn take_notice(&mut self) -> Option<String> {
-        self.notice.take()
+        self.notice.take().or_else(|| self.ops.take_hook_notice())
+    }
+
+    pub fn open_keyboard_settings(&mut self) -> Result<(), BackendError> {
+        self.ops.open_keyboard_settings()
     }
 
     pub fn apply(&mut self, config: &Config) -> Result<(), BackendError> {
@@ -123,11 +130,15 @@ impl<O: BackendOps> BackendManager<O> {
 
 pub struct SystemOps {
     hook: Option<sev_hook::HookController>,
+    hook_notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl SystemOps {
     pub fn new() -> Self {
-        Self { hook: None }
+        Self {
+            hook: None,
+            hook_notice: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 }
 
@@ -140,8 +151,13 @@ impl Default for SystemOps {
 impl BackendOps for SystemOps {
     fn start_hook(&mut self, config: &Config) -> Result<(), BackendError> {
         let shared = std::sync::Arc::new(std::sync::RwLock::new(config.clone()));
-        let controller = sev_hook::HookController::start(shared)
-            .map_err(|err| BackendError::HookStart(err.to_string()))?;
+        let slot = std::sync::Arc::clone(&self.hook_notice);
+        let controller = sev_hook::HookController::start_with_notice(shared, move |message| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(message);
+            }
+        })
+        .map_err(|err| BackendError::HookStart(err.to_string()))?;
         self.hook = Some(controller);
         Ok(())
     }
@@ -166,6 +182,13 @@ impl BackendOps for SystemOps {
 
     fn tip_enabled(&mut self) -> bool {
         sev_tsf::tip_enabled()
+    }
+
+    fn take_hook_notice(&mut self) -> Option<String> {
+        self.hook_notice
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     fn open_keyboard_settings(&mut self) -> Result<(), BackendError> {
@@ -211,6 +234,7 @@ mod tests {
         fail_stop_tsf: bool,
         fail_start_hook: bool,
         fail_open_settings: bool,
+        hook_notice: Option<String>,
     }
 
     impl BackendOps for FakeOps {
@@ -262,6 +286,10 @@ mod tests {
                 return Err(BackendError::KeyboardSettings("fake".into()));
             }
             Ok(())
+        }
+
+        fn take_hook_notice(&mut self) -> Option<String> {
+            self.hook_notice.take()
         }
     }
 
@@ -483,6 +511,30 @@ mod tests {
             ["start_hook", "stop_hook", "start_hook"]
         );
         assert_eq!(manager.active(), Some(Backend::Hook));
+    }
+
+    #[test]
+    fn manager_surfaces_hook_watchdog_notice_through_take_notice() {
+        let ops = FakeOps {
+            hook_notice: Some("S-EV re-registered the hook after Windows removed it".into()),
+            ..Default::default()
+        };
+        let mut manager = BackendManager::new(ops);
+        assert_eq!(
+            manager.take_notice().as_deref(),
+            Some("S-EV re-registered the hook after Windows removed it")
+        );
+        assert_eq!(manager.take_notice(), None);
+    }
+
+    #[test]
+    fn open_keyboard_settings_is_forwarded_to_backend_ops() {
+        let mut manager = BackendManager::new(FakeOps::default());
+        manager.open_keyboard_settings().unwrap();
+        assert_eq!(manager.ops.events, ["open_keyboard_settings"]);
+        manager.ops.fail_open_settings = true;
+        let error = manager.open_keyboard_settings().unwrap_err();
+        assert!(matches!(error, BackendError::KeyboardSettings(_)));
     }
 
     #[test]

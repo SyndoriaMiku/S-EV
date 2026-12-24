@@ -12,7 +12,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use crate::backend::{BackendManager, BackendOps, SystemOps};
 use crate::settings::{
     ForegroundTracker, HotkeyApi, HotkeyController, SettingsController, SettingsDraft,
-    SystemHotkeyApi, foreground_app_name, resolve_config_path, tray_tooltip,
+    SystemHotkeyApi, foreground_app_name, resolve_config_path, tooltip_detail, tray_tooltip,
 };
 use crate::single_instance::{
     InstanceBackend, RestartOutcome, SingleInstance, TrayInstance, WindowsInstanceBackend,
@@ -79,15 +79,42 @@ fn create_tray() -> Result<(TrayIcon, MenuIds), String> {
     Ok((tray, ids))
 }
 
+fn apply_services_with_diagnostic<H: HotkeyApi, O: BackendOps>(
+    hotkeys: &mut HotkeyController<H>,
+    backend: &mut BackendManager<O>,
+    config: &Config,
+) -> Result<Option<String>, String> {
+    let diagnostic = hotkeys
+        .apply_configured(config.toggle_hotkey.as_deref())
+        .map_err(|error| error.to_string())?;
+    backend.apply(config).map_err(|error| error.to_string())?;
+    Ok(diagnostic)
+}
+
 fn apply_services<H: HotkeyApi, O: BackendOps>(
     hotkeys: &mut HotkeyController<H>,
     backend: &mut BackendManager<O>,
     config: &Config,
 ) -> Result<(), String> {
-    hotkeys
-        .apply(config.toggle_hotkey.as_deref())
-        .map_err(|error| error.to_string())?;
-    backend.apply(config).map_err(|error| error.to_string())
+    apply_services_with_diagnostic(hotkeys, backend, config).map(|_| ())
+}
+
+fn tooltip_text(config: &Config, error: Option<&str>, status: Option<&str>) -> String {
+    tray_tooltip(config, tooltip_detail(error, status))
+}
+
+fn open_keyboard_settings_action<O: BackendOps>(
+    backend: &mut BackendManager<O>,
+    error: &mut Option<String>,
+    status: &mut Option<String>,
+) {
+    match backend.open_keyboard_settings() {
+        Ok(()) => {
+            *error = None;
+            *status = Some("Opened Windows keyboard settings.".to_owned());
+        }
+        Err(err) => *error = Some(err.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,7 +216,7 @@ struct TrayApp {
 
 impl TrayApp {
     fn update_tooltip(&mut self, config: &Config) {
-        let text = tray_tooltip(config, self.error.as_deref());
+        let text = tooltip_text(config, self.error.as_deref(), self.status.as_deref());
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(text));
         }
@@ -368,6 +395,7 @@ impl TrayApp {
         let ctx = root_ui.ctx().clone();
         let mut save = false;
         let mut restart = false;
+        let mut open_keyboard = false;
         {
             let Self {
                 controller,
@@ -480,6 +508,9 @@ impl TrayApp {
                         save = true;
                     }
                 });
+                if ui.button("Open Windows keyboard settings").clicked() {
+                    open_keyboard = true;
+                }
                 if controller.restart_elevated_available() {
                     ui.separator();
                     ui.label(
@@ -498,6 +529,9 @@ impl TrayApp {
         if restart {
             self.request_restart_elevated(&ctx);
         }
+        if open_keyboard {
+            open_keyboard_settings_action(&mut self.backend, &mut self.error, &mut self.status);
+        }
     }
 }
 
@@ -506,6 +540,11 @@ impl eframe::App for TrayApp {
         self.foreground.observe(foreground_app_name().as_deref());
         self.handle_tray_events(ctx);
         self.handle_hotkey_events();
+        if let Some(notice) = self.backend.take_notice() {
+            self.status = Some(notice);
+            let config = self.controller.config().clone();
+            self.update_tooltip(&config);
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.shutdown {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -551,12 +590,10 @@ pub fn run() -> Result<(), String> {
     };
 
     let initial = app.controller.config().clone();
-    if let Err(err) = {
-        let hotkeys = &mut app.hotkeys;
-        let backend = &mut app.backend;
-        apply_services(hotkeys, backend, &initial)
-    } {
-        app.error = Some(err);
+    match apply_services_with_diagnostic(&mut app.hotkeys, &mut app.backend, &initial) {
+        Ok(Some(diagnostic)) => app.error = Some(diagnostic),
+        Ok(None) => {}
+        Err(err) => app.error = Some(err),
     }
     if let Some(notice) = app.backend.take_notice() {
         app.status = Some(notice);
@@ -597,8 +634,11 @@ mod tests {
     use sev_config::{Backend, Config};
     use sev_hook::ElevationError;
 
-    use super::{apply_services, restart_elevated_with_services};
-    use crate::backend::{BackendError, BackendManager, BackendOps};
+    use super::{
+        apply_services, apply_services_with_diagnostic, open_keyboard_settings_action,
+        restart_elevated_with_services, tooltip_text,
+    };
+    use crate::backend::{BackendError, BackendManager, BackendOps, TSF_NOT_ENABLED_ACTION};
     use crate::settings::{Hotkey, HotkeyApi, HotkeyController, HotkeyError};
     use crate::single_instance::{AlreadyRunning, InstanceBackend, RestartOutcome, SingleInstance};
 
@@ -773,6 +813,57 @@ mod tests {
             active,
             shared: LockShared::default(),
         }
+    }
+
+    #[test]
+    fn invalid_saved_hotkey_is_treated_as_unset_and_backend_still_starts() {
+        let (hotkey_api, calls, registered) = FakeHotkeyApi::new(None);
+        let (ops, events, active) = FakeOps::new();
+        let mut hotkeys = HotkeyController::new(hotkey_api);
+        let mut backend = BackendManager::new(ops);
+        let config = Config {
+            backend: Backend::Hook,
+            toggle_hotkey: Some("Ctrl+Ctrl+V".into()),
+            ..Default::default()
+        };
+        let diagnostic = apply_services_with_diagnostic(&mut hotkeys, &mut backend, &config)
+            .unwrap()
+            .expect("invalid saved hotkey must surface a diagnostic");
+        assert!(diagnostic.contains("invalid"));
+        assert!(diagnostic.contains("Ctrl+Ctrl+V"));
+        assert!(!registered.get());
+        assert!(calls.borrow().is_empty());
+        assert_eq!(hotkeys.current(), None);
+        assert_eq!(*active.borrow(), Some(Backend::Hook));
+        assert_eq!(events.borrow().as_slice(), ["start_hook"]);
+    }
+
+    #[test]
+    fn startup_tsf_notice_surfaces_in_tooltip_without_error() {
+        let config = Config {
+            backend: Backend::Tsf,
+            ..Default::default()
+        };
+        let tooltip = tooltip_text(&config, None, Some(TSF_NOT_ENABLED_ACTION));
+        assert!(tooltip.contains("TSF mode selected"));
+        assert!(tooltip.contains("S-EV"));
+        assert!(tooltip_text(&config, Some("boom"), Some(TSF_NOT_ENABLED_ACTION)).contains("boom"));
+    }
+
+    #[test]
+    fn open_keyboard_settings_action_uses_backend_and_updates_status() {
+        let (ops, events, _) = FakeOps::new();
+        let mut backend = BackendManager::new(ops);
+        let mut error = Some("old error".to_owned());
+        let mut status = None;
+        open_keyboard_settings_action(&mut backend, &mut error, &mut status);
+        assert!(error.is_none());
+        assert!(
+            status
+                .as_deref()
+                .is_some_and(|text| text.contains("keyboard settings"))
+        );
+        assert_eq!(events.borrow().as_slice(), ["open_keyboard_settings"]);
     }
 
     #[test]
