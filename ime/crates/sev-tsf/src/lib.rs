@@ -13,6 +13,6 @@ pub use input_processor::{
     process_basename,
 };
 pub use registration::{
-    RegistrationSystem, TsfError, register_machine_tip, register_machine_tip_with, tip_registered,
-    unregister_machine_tip, unregister_machine_tip_with,
+    RegistrationSystem, TsfError, register_machine_tip, register_machine_tip_with, tip_enabled,
+    tip_registered, unregister_machine_tip, unregister_machine_tip_with,
 };

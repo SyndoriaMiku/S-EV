@@ -1,0 +1,1111 @@
+//! Settings validation, hotkey parsing/registration, and save-then-apply commits.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+
+use sev_config::{Backend, Config, ConfigError, normalize_exclusion};
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub vk: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyError {
+    Empty,
+    InvalidSyntax(String),
+    DuplicateModifier(String),
+    UnsupportedKey(String),
+    MissingModifier(String),
+    AlreadyRegistered,
+    RegistrationFailed(u32),
+}
+
+impl fmt::Display for HotkeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("hotkey is empty"),
+            Self::InvalidSyntax(token) => write!(f, "invalid hotkey syntax near {token:?}"),
+            Self::DuplicateModifier(name) => write!(f, "duplicate hotkey modifier: {name}"),
+            Self::UnsupportedKey(key) => write!(f, "unsupported hotkey key: {key:?}"),
+            Self::MissingModifier(key) => write!(
+                f,
+                "hotkey {key:?} needs Ctrl, Alt, Shift, Win, or a function key"
+            ),
+            Self::AlreadyRegistered => {
+                f.write_str("hotkey is already registered by another application")
+            }
+            Self::RegistrationFailed(code) => {
+                write!(f, "could not register hotkey (Win32 error {code})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HotkeyError {}
+
+pub fn parse_hotkey(input: &str) -> Result<Hotkey, HotkeyError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(HotkeyError::Empty);
+    }
+    let mut modifiers = 0u32;
+    let mut key: Option<(u32, String)> = None;
+
+    for raw in trimmed.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(HotkeyError::InvalidSyntax(raw.to_owned()));
+        }
+        if let Some((bit, name)) = modifier_token(token) {
+            if modifiers & bit != 0 {
+                return Err(HotkeyError::DuplicateModifier(name.to_owned()));
+            }
+            modifiers |= bit;
+            continue;
+        }
+        if key.is_some() {
+            return Err(HotkeyError::UnsupportedKey(token.to_owned()));
+        }
+        let parsed =
+            key_token(token).ok_or_else(|| HotkeyError::UnsupportedKey(token.to_owned()))?;
+        key = Some(parsed);
+    }
+
+    let Some((vk, key_label)) = key else {
+        return Err(HotkeyError::InvalidSyntax(trimmed.to_owned()));
+    };
+    let is_function_key = (0x70..=0x87).contains(&vk);
+    if modifiers == 0 && !is_function_key {
+        return Err(HotkeyError::MissingModifier(key_label));
+    }
+    let label = format_label(modifiers, &key_label);
+    Ok(Hotkey {
+        modifiers,
+        vk,
+        label,
+    })
+}
+
+fn modifier_token(token: &str) -> Option<(u32, &'static str)> {
+    if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+        Some((MOD_CONTROL, "Ctrl"))
+    } else if token.eq_ignore_ascii_case("alt") {
+        Some((MOD_ALT, "Alt"))
+    } else if token.eq_ignore_ascii_case("shift") {
+        Some((MOD_SHIFT, "Shift"))
+    } else if token.eq_ignore_ascii_case("win") || token.eq_ignore_ascii_case("windows") {
+        Some((MOD_WIN, "Win"))
+    } else {
+        None
+    }
+}
+
+fn key_token(token: &str) -> Option<(u32, String)> {
+    let mut chars = token.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        if first.is_ascii_alphabetic() {
+            let upper = first.to_ascii_uppercase();
+            return Some((upper as u32, upper.to_string()));
+        }
+        if first.is_ascii_digit() {
+            return Some((first as u32, first.to_string()));
+        }
+        return None;
+    }
+    if (first == 'f' || first == 'F') && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        let number: u32 = rest.parse().ok()?;
+        if (1..=24).contains(&number) {
+            return Some((0x70 + number - 1, format!("F{number}")));
+        }
+    }
+    None
+}
+
+fn format_label(modifiers: u32, key: &str) -> String {
+    let mut parts = Vec::new();
+    if modifiers & MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if modifiers & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if modifiers & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+pub trait HotkeyApi {
+    fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError>;
+    fn unregister(&mut self);
+}
+
+pub struct HotkeyController<A: HotkeyApi> {
+    api: A,
+    current: Option<Hotkey>,
+}
+
+impl<A: HotkeyApi> HotkeyController<A> {
+    pub fn new(api: A) -> Self {
+        Self { api, current: None }
+    }
+
+    pub fn current(&self) -> Option<&Hotkey> {
+        self.current.as_ref()
+    }
+
+    pub fn apply(&mut self, input: Option<&str>) -> Result<(), HotkeyError> {
+        let trimmed = input.map(str::trim).filter(|text| !text.is_empty());
+        let desired = match trimmed {
+            Some(text) => Some(parse_hotkey(text)?),
+            None => None,
+        };
+        if desired == self.current {
+            return Ok(());
+        }
+        let previous = self.current.take();
+        if previous.is_some() {
+            self.api.unregister();
+        }
+        let Some(hotkey) = desired else {
+            return Ok(());
+        };
+        match self.api.register(&hotkey) {
+            Ok(()) => {
+                self.current = Some(hotkey);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(old) = previous {
+                    if self.api.register(&old).is_ok() {
+                        self.current = Some(old);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+enum HotkeyCommand {
+    Register(Hotkey, std::sync::mpsc::SyncSender<Result<(), HotkeyError>>),
+    Unregister(std::sync::mpsc::SyncSender<()>),
+    Quit,
+}
+
+/// Real Win32 `RegisterHotKey` backend on a dedicated message-loop thread.
+pub struct SystemHotkeyApi {
+    commands: std::sync::mpsc::Sender<HotkeyCommand>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SystemHotkeyApi {
+    pub fn new() -> (Self, Receiver<()>) {
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("sev-hotkey".into())
+            .spawn(move || hotkey_thread(command_rx, event_tx))
+            .expect("spawn hotkey thread");
+        (
+            Self {
+                commands: command_tx,
+                thread: Some(thread),
+            },
+            event_rx,
+        )
+    }
+}
+
+impl Drop for SystemHotkeyApi {
+    fn drop(&mut self) {
+        let _ = self.commands.send(HotkeyCommand::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl HotkeyApi for SystemHotkeyApi {
+    fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(HotkeyCommand::Register(hotkey.clone(), reply_tx))
+            .map_err(|_| HotkeyError::RegistrationFailed(0))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or(Err(HotkeyError::RegistrationFailed(0)))
+    }
+
+    fn unregister(&mut self) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .commands
+            .send(HotkeyCommand::Unregister(reply_tx))
+            .is_ok()
+        {
+            let _ = reply_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sender<()>) {
+    use std::sync::mpsc::TryRecvError;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_HOTKEY,
+    };
+
+    const HOTKEY_ID: i32 = 0x5345;
+    let mut registered: Option<Hotkey> = None;
+    let mut msg = MSG::default();
+    // SAFETY: creates this thread's message queue so RegisterHotKey can post WM_HOTKEY here.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(HotkeyCommand::Register(hotkey, reply)) => {
+                    if registered.take().is_some() {
+                        // SAFETY: unregisters the hotkey owned by this thread.
+                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                    }
+                    let modifiers = HOT_KEY_MODIFIERS(hotkey.modifiers) | MOD_NOREPEAT;
+                    // SAFETY: registers a hotkey on this thread; vk comes from validated input.
+                    let result = unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, hotkey.vk) };
+                    let mapped = match result {
+                        Ok(()) => {
+                            registered = Some(hotkey);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            // SAFETY: reads the calling thread's last error right after the call.
+                            let code = unsafe { GetLastError() }.0;
+                            if code == ERROR_HOTKEY_ALREADY_REGISTERED.0 {
+                                Err(HotkeyError::AlreadyRegistered)
+                            } else if code != 0 {
+                                Err(HotkeyError::RegistrationFailed(code))
+                            } else {
+                                Err(HotkeyError::RegistrationFailed(err.code().0 as u32))
+                            }
+                        }
+                    };
+                    let _ = reply.send(mapped);
+                }
+                Ok(HotkeyCommand::Unregister(reply)) => {
+                    registered = None;
+                    // SAFETY: unregisters the hotkey owned by this thread.
+                    let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                    let _ = reply.send(());
+                }
+                Ok(HotkeyCommand::Quit) => {
+                    if registered.take().is_some() {
+                        // SAFETY: unregisters the hotkey owned by this thread.
+                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                    }
+                    return;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if registered.take().is_some() {
+                        // SAFETY: unregisters the hotkey owned by this thread.
+                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                    }
+                    return;
+                }
+            }
+        }
+        // SAFETY: drains this thread's message queue without blocking.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
+                let _ = events.send(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn resolve_config_path(exe: &Path) -> PathBuf {
+    sev_config::config_path(exe)
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    Hotkey(HotkeyError),
+    InvalidExclusion(ConfigError),
+    Save(ConfigError),
+    Apply(String),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hotkey(err) => write!(f, "{err}"),
+            Self::InvalidExclusion(err) => write!(f, "{err}"),
+            Self::Save(err) => write!(f, "could not save sev.json: {err}"),
+            Self::Apply(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsDraft {
+    pub backend: Backend,
+    pub enabled: bool,
+    pub toggle_hotkey: String,
+    pub excluded_apps: Vec<String>,
+    pub new_exclusion: String,
+}
+
+impl SettingsDraft {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            backend: config.backend,
+            enabled: config.enabled,
+            toggle_hotkey: config.toggle_hotkey.clone().unwrap_or_default(),
+            excluded_apps: config.excluded_apps.clone(),
+            new_exclusion: String::new(),
+        }
+    }
+
+    pub fn to_config(&self) -> Result<Config, SettingsError> {
+        let toggle_hotkey = {
+            let trimmed = self.toggle_hotkey.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_hotkey(trimmed).map_err(SettingsError::Hotkey)?.label)
+            }
+        };
+        let mut excluded_apps = Vec::with_capacity(self.excluded_apps.len());
+        for entry in &self.excluded_apps {
+            let normalized = normalize_exclusion(entry).map_err(SettingsError::InvalidExclusion)?;
+            if !excluded_apps.contains(&normalized) {
+                excluded_apps.push(normalized);
+            }
+        }
+        Ok(Config {
+            enabled: self.enabled,
+            backend: self.backend,
+            excluded_apps,
+            toggle_hotkey,
+        })
+    }
+
+    pub fn add_exclusion(&mut self, entry: &str) -> Result<(), SettingsError> {
+        let normalized = normalize_exclusion(entry).map_err(SettingsError::InvalidExclusion)?;
+        if !self
+            .excluded_apps
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            self.excluded_apps.push(normalized);
+        }
+        Ok(())
+    }
+
+    pub fn add_new_exclusion(&mut self) -> Result<(), SettingsError> {
+        let entry = self.new_exclusion.clone();
+        self.add_exclusion(&entry)?;
+        self.new_exclusion.clear();
+        Ok(())
+    }
+
+    pub fn add_foreground_exclusion(&mut self, exe_name: &str) -> Result<(), SettingsError> {
+        self.add_exclusion(exe_name)
+    }
+
+    pub fn remove_exclusion(&mut self, index: usize) {
+        if index < self.excluded_apps.len() {
+            self.excluded_apps.remove(index);
+        }
+    }
+
+    pub fn toggle_enabled(&mut self) {
+        self.enabled = !self.enabled;
+    }
+
+    pub fn restart_elevated_available(&self) -> bool {
+        self.backend == Backend::Hook
+    }
+}
+
+pub struct SettingsController {
+    path: PathBuf,
+    config: Config,
+    diagnostic: Option<String>,
+}
+
+impl SettingsController {
+    pub fn open(path: PathBuf) -> (Self, SettingsDraft, Option<String>) {
+        let loaded = sev_config::load(&path);
+        let draft = SettingsDraft::from_config(&loaded.config);
+        (
+            Self {
+                path,
+                config: loaded.config,
+                diagnostic: loaded.diagnostic.clone(),
+            },
+            draft,
+            loaded.diagnostic,
+        )
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn diagnostic(&self) -> Option<&str> {
+        self.diagnostic.as_deref()
+    }
+
+    pub fn commit<F>(
+        &mut self,
+        draft: &SettingsDraft,
+        mut apply: F,
+    ) -> Result<Config, SettingsError>
+    where
+        F: FnMut(&Config) -> Result<(), String>,
+    {
+        let candidate = draft.to_config()?;
+        sev_config::save(&self.path, &candidate).map_err(SettingsError::Save)?;
+        match apply(&candidate) {
+            Ok(()) => {
+                self.config = candidate.clone();
+                Ok(candidate)
+            }
+            Err(message) => {
+                let rollback = sev_config::save(&self.path, &self.config)
+                    .map_err(SettingsError::Save)
+                    .and_then(|()| apply(&self.config).map_err(SettingsError::Apply));
+                match rollback {
+                    Ok(()) => Err(SettingsError::Apply(message)),
+                    Err(error) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous config failed: {error}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    pub fn toggle_enabled<F>(
+        &mut self,
+        draft: &mut SettingsDraft,
+        apply: F,
+    ) -> Result<Config, SettingsError>
+    where
+        F: FnMut(&Config) -> Result<(), String>,
+    {
+        let mut next = draft.clone();
+        next.toggle_enabled();
+        let config = self.commit(&next, apply)?;
+        *draft = SettingsDraft::from_config(&config);
+        Ok(config)
+    }
+}
+
+/// Lowercase executable basename of the current foreground window, if readable.
+pub fn foreground_app_name() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::core::PWSTR;
+
+    // SAFETY: reads the foreground window handle; no side effects.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: `process_id` is valid for writes; an invalid window yields 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+    if process_id == 0 {
+        return None;
+    }
+    // SAFETY: opens a limited query handle that is closed below.
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    // SAFETY: `path` holds `length` writable UTF-16 units.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    // SAFETY: `process` came from OpenProcess and is closed exactly once.
+    let _ = unsafe { CloseHandle(process) };
+    result.ok()?;
+    let name = sev_hook::hook_thread::process_basename(&String::from_utf16_lossy(
+        &path[..length as usize],
+    ));
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use sev_config::{Backend, Config};
+
+    use super::{
+        Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+        SettingsController, SettingsDraft, SettingsError, parse_hotkey, resolve_config_path,
+    };
+    use crate::backend::{BackendManager, BackendOps};
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join("sev-tray-tests").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingHotkeyApi {
+        calls: Rc<RefCell<Vec<String>>>,
+        conflict: Option<String>,
+    }
+
+    impl HotkeyApi for RecordingHotkeyApi {
+        fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("register:{}", hotkey.label));
+            if self.conflict.as_deref() == Some(hotkey.label.as_str()) {
+                Err(HotkeyError::AlreadyRegistered)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn unregister(&mut self) {
+            self.calls.borrow_mut().push("unregister".to_string());
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBackendOps {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        active_hook: bool,
+        active_tsf: bool,
+        tip_enabled: bool,
+    }
+
+    impl BackendOps for FakeBackendOps {
+        fn start_hook(&mut self, _config: &Config) -> Result<(), crate::backend::BackendError> {
+            assert!(!self.active_hook && !self.active_tsf);
+            self.active_hook = true;
+            self.events.borrow_mut().push("start_hook");
+            Ok(())
+        }
+
+        fn stop_hook(&mut self) -> Result<(), crate::backend::BackendError> {
+            assert!(self.active_hook);
+            self.active_hook = false;
+            self.events.borrow_mut().push("stop_hook");
+            Ok(())
+        }
+
+        fn start_tsf(&mut self, _config: &Config) -> Result<(), crate::backend::BackendError> {
+            assert!(!self.active_hook && !self.active_tsf);
+            self.active_tsf = true;
+            self.events.borrow_mut().push("start_tsf");
+            Ok(())
+        }
+
+        fn stop_tsf(&mut self) -> Result<(), crate::backend::BackendError> {
+            assert!(self.active_tsf);
+            self.active_tsf = false;
+            self.events.borrow_mut().push("stop_tsf");
+            Ok(())
+        }
+
+        fn tip_enabled(&mut self) -> bool {
+            self.tip_enabled
+        }
+
+        fn open_keyboard_settings(&mut self) -> Result<(), crate::backend::BackendError> {
+            self.events.borrow_mut().push("open_keyboard_settings");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_canonicalizes_modifiers_and_letter_key() {
+        let hotkey = parse_hotkey(" ctrl + shift + v ").unwrap();
+        assert_eq!(hotkey.modifiers, MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(hotkey.vk, 0x56);
+        assert_eq!(hotkey.label, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn parse_accepts_standalone_function_keys() {
+        let hotkey = parse_hotkey("f8").unwrap();
+        assert_eq!(hotkey.modifiers, 0);
+        assert_eq!(hotkey.vk, 0x77);
+        assert_eq!(hotkey.label, "F8");
+        assert_eq!(parse_hotkey("F24").unwrap().label, "F24");
+    }
+
+    #[test]
+    fn parse_orders_all_modifiers_deterministically() {
+        let hotkey = parse_hotkey("win+shift+alt+ctrl+a").unwrap();
+        assert_eq!(
+            hotkey.modifiers,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN
+        );
+        assert_eq!(hotkey.label, "Ctrl+Alt+Shift+Win+A");
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_modifiers() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Ctrl+V"),
+            Err(HotkeyError::DuplicateModifier("Ctrl".into()))
+        );
+        assert_eq!(
+            parse_hotkey("shift+Shift+F2"),
+            Err(HotkeyError::DuplicateModifier("Shift".into()))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unsupported_keys() {
+        assert!(matches!(
+            parse_hotkey("Ctrl+Shift+Plus"),
+            Err(HotkeyError::UnsupportedKey(_))
+        ));
+        assert!(matches!(
+            parse_hotkey("Ctrl+F25"),
+            Err(HotkeyError::UnsupportedKey(_))
+        ));
+        assert!(matches!(
+            parse_hotkey("Ctrl+A+B"),
+            Err(HotkeyError::UnsupportedKey(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_empty_and_malformed_forms() {
+        assert_eq!(parse_hotkey("   "), Err(HotkeyError::Empty));
+        assert!(matches!(
+            parse_hotkey("Ctrl+Shift+"),
+            Err(HotkeyError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_hotkey("Ctrl+Shift"),
+            Err(HotkeyError::InvalidSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_plain_printable_keys_without_modifiers() {
+        assert!(matches!(
+            parse_hotkey("V"),
+            Err(HotkeyError::MissingModifier(_))
+        ));
+        assert!(matches!(
+            parse_hotkey("7"),
+            Err(HotkeyError::MissingModifier(_))
+        ));
+    }
+
+    #[test]
+    fn empty_hotkey_never_registers_or_unregisters() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(None).unwrap();
+        controller.apply(Some("")).unwrap();
+        controller.apply(Some("   ")).unwrap();
+        assert!(calls.borrow().is_empty());
+        assert_eq!(controller.current(), None);
+    }
+
+    #[test]
+    fn valid_hotkey_registers_once_and_reapplying_same_is_a_noop() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("ctrl+shift+v")).unwrap();
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        assert_eq!(calls.borrow().as_slice(), ["register:Ctrl+Shift+V"]);
+        assert_eq!(controller.current().unwrap().label, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn changing_hotkey_unregisters_old_before_registering_new() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        controller.apply(Some("Alt+F8")).unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["register:Ctrl+Shift+V", "unregister", "register:Alt+F8"]
+        );
+        assert_eq!(controller.current().unwrap().label, "Alt+F8");
+    }
+
+    #[test]
+    fn clearing_hotkey_unregisters_previous() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        controller.apply(None).unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["register:Ctrl+Shift+V", "unregister"]
+        );
+        assert_eq!(controller.current(), None);
+    }
+
+    #[test]
+    fn invalid_hotkey_does_not_change_existing_registration() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        let error = controller.apply(Some("Ctrl+Ctrl+V")).unwrap_err();
+        assert!(matches!(error, HotkeyError::DuplicateModifier(_)));
+        assert_eq!(calls.borrow().as_slice(), ["register:Ctrl+Shift+V"]);
+        assert_eq!(controller.current().unwrap().label, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn duplicate_system_hotkey_is_rejected_and_previous_is_restored() {
+        let api = RecordingHotkeyApi {
+            conflict: Some("Alt+F8".into()),
+            ..Default::default()
+        };
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        let error = controller.apply(Some("Alt+F8")).unwrap_err();
+        assert_eq!(error, HotkeyError::AlreadyRegistered);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "register:Ctrl+Shift+V",
+                "unregister",
+                "register:Alt+F8",
+                "register:Ctrl+Shift+V"
+            ]
+        );
+        assert_eq!(controller.current().unwrap().label, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn first_registration_conflict_leaves_no_current_hotkey() {
+        let api = RecordingHotkeyApi {
+            conflict: Some("Alt+F8".into()),
+            ..Default::default()
+        };
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        let error = controller.apply(Some("Alt+F8")).unwrap_err();
+        assert_eq!(error, HotkeyError::AlreadyRegistered);
+        assert_eq!(calls.borrow().as_slice(), ["register:Alt+F8"]);
+        assert_eq!(controller.current(), None);
+    }
+
+    #[test]
+    fn draft_adds_validates_and_deduplicates_exclusions() {
+        let mut draft = SettingsDraft::from_config(&Config::default());
+        draft.add_exclusion(" Notepad.EXE ").unwrap();
+        draft.add_exclusion("notepad.exe").unwrap();
+        assert_eq!(draft.excluded_apps, ["notepad.exe"]);
+        draft.add_foreground_exclusion("Code.EXE").unwrap();
+        assert_eq!(draft.excluded_apps, ["notepad.exe", "code.exe"]);
+        assert!(matches!(
+            draft.add_exclusion(r"C:\apps\code.exe"),
+            Err(SettingsError::InvalidExclusion(_))
+        ));
+        draft.remove_exclusion(0);
+        assert_eq!(draft.excluded_apps, ["code.exe"]);
+        draft.new_exclusion = "  Vim.EXE ".into();
+        draft.add_new_exclusion().unwrap();
+        assert_eq!(draft.excluded_apps, ["code.exe", "vim.exe"]);
+        assert_eq!(draft.new_exclusion, "");
+    }
+
+    #[test]
+    fn draft_persists_chosen_backend_and_canonical_hotkey() {
+        let dir = test_dir("persist_backend");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, diagnostic) = SettingsController::open(path.clone());
+        assert_eq!(diagnostic, None);
+        draft.backend = Backend::Tsf;
+        draft.enabled = false;
+        draft.toggle_hotkey = "ctrl+shift+v".into();
+        draft.add_exclusion("Code.EXE").unwrap();
+        let saved = controller
+            .commit(&draft, |config| {
+                assert_eq!(config.backend, Backend::Tsf);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(saved.backend, Backend::Tsf);
+        assert_eq!(saved.toggle_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+        let on_disk = sev_config::load(&path).config;
+        assert_eq!(on_disk.backend, Backend::Tsf);
+        assert!(!on_disk.enabled);
+        assert_eq!(on_disk.toggle_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+        assert_eq!(on_disk.excluded_apps, ["code.exe"]);
+        let (reopened, draft, diagnostic) = SettingsController::open(path);
+        assert_eq!(diagnostic, None);
+        assert_eq!(reopened.config().backend, Backend::Tsf);
+        assert_eq!(draft.backend, Backend::Tsf);
+        assert_eq!(draft.toggle_hotkey, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn settings_commit_saves_before_applying_backend() {
+        let dir = test_dir("save_then_apply");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        let ops = FakeBackendOps {
+            tip_enabled: true,
+            ..Default::default()
+        };
+        let mut manager = BackendManager::new(ops);
+
+        draft.backend = Backend::Hook;
+        controller
+            .commit(&draft, |config| {
+                assert_eq!(sev_config::load(&path).config.backend, Backend::Hook);
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert_eq!(manager.active(), Some(Backend::Hook));
+
+        draft.backend = Backend::Tsf;
+        controller
+            .commit(&draft, |config| {
+                assert_eq!(
+                    sev_config::load(&path).config.backend,
+                    Backend::Tsf,
+                    "saved config must be on disk before backend apply"
+                );
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert_eq!(manager.active(), Some(Backend::Tsf));
+    }
+
+    #[test]
+    fn settings_apply_failure_restores_previous_config() {
+        let dir = test_dir("rollback_apply");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        controller.commit(&draft, |_| Ok(())).unwrap();
+
+        draft.backend = Backend::Tsf;
+        draft.toggle_hotkey = "Alt+F8".into();
+        let mut calls = 0;
+        let error = controller
+            .commit(&draft, |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err("hotkey is already registered by another application".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(error, SettingsError::Apply(_)));
+        assert!(error.to_string().contains("already registered"));
+        assert_eq!(calls, 2, "failed apply must re-apply previous config");
+        assert_eq!(controller.config().backend, Backend::Hook);
+        assert_eq!(controller.config().toggle_hotkey, None);
+        let disk = sev_config::load(&path).config;
+        assert_eq!(disk.backend, Backend::Hook);
+        assert_eq!(disk.toggle_hotkey, None);
+    }
+
+    #[test]
+    fn invalid_hotkey_is_rejected_before_save() {
+        let dir = test_dir("invalid_hotkey_no_save");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.toggle_hotkey = "Ctrl+Ctrl+V".into();
+        let called = RefCell::new(false);
+        let error = controller
+            .commit(&draft, |_| {
+                *called.borrow_mut() = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, SettingsError::Hotkey(_)));
+        assert!(!called.into_inner());
+        assert!(!path.exists());
+        assert_eq!(controller.config().backend, Backend::Hook);
+    }
+
+    #[test]
+    fn corrupt_existing_config_is_preserved_and_commit_errors() {
+        let dir = test_dir("corrupt_config");
+        let path = dir.join("sev.json");
+        fs::write(&path, b"{ corrupt").unwrap();
+        let (mut controller, mut draft, diagnostic) = SettingsController::open(path.clone());
+        assert!(diagnostic.is_some());
+        draft.enabled = false;
+        let error = controller.commit(&draft, |_| Ok(())).unwrap_err();
+        assert!(matches!(error, SettingsError::Save(_)));
+        assert_eq!(fs::read(&path).unwrap(), b"{ corrupt");
+        assert!(controller.config().enabled);
+    }
+
+    #[test]
+    fn missing_config_directory_save_error_preserves_previous_memory_config() {
+        let dir = test_dir("missing_dir");
+        let path = dir.join("missing").join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path);
+        draft.enabled = false;
+        let error = controller.commit(&draft, |_| Ok(())).unwrap_err();
+        assert!(matches!(error, SettingsError::Save(_)));
+        assert!(error.to_string().contains("sev.json"));
+        assert!(controller.config().enabled);
+    }
+
+    #[test]
+    fn toggle_hotkey_path_updates_config_and_restarts_hook_without_overlap() {
+        let dir = test_dir("toggle_hook");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        let ops = FakeBackendOps::default();
+        let events = Rc::clone(&ops.events);
+        let mut manager = BackendManager::new(ops);
+        controller
+            .commit(&draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert_eq!(manager.active(), Some(Backend::Hook));
+        controller
+            .toggle_enabled(&mut draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert!(!draft.enabled);
+        assert!(!sev_config::load(&path).config.enabled);
+        assert_eq!(manager.active(), None);
+        controller
+            .toggle_enabled(&mut draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert!(draft.enabled);
+        assert!(sev_config::load(&path).config.enabled);
+        assert_eq!(manager.active(), Some(Backend::Hook));
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["start_hook", "stop_hook", "start_hook"]
+        );
+    }
+
+    #[test]
+    fn toggle_hotkey_path_updates_config_and_stops_tsf_without_overlap() {
+        let dir = test_dir("toggle_tsf");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.backend = Backend::Tsf;
+        let ops = FakeBackendOps {
+            tip_enabled: true,
+            ..Default::default()
+        };
+        let events = Rc::clone(&ops.events);
+        let mut manager = BackendManager::new(ops);
+        controller
+            .commit(&draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert_eq!(manager.active(), Some(Backend::Tsf));
+        controller
+            .toggle_enabled(&mut draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert!(!sev_config::load(&path).config.enabled);
+        assert_eq!(manager.active(), None);
+        controller
+            .toggle_enabled(&mut draft, |config| {
+                manager.apply(config).map_err(|err| err.to_string())
+            })
+            .unwrap();
+        assert!(sev_config::load(&path).config.enabled);
+        assert_eq!(manager.active(), Some(Backend::Tsf));
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["start_tsf", "stop_tsf", "start_tsf"]
+        );
+    }
+
+    #[test]
+    fn restart_elevated_option_is_only_available_for_hook() {
+        let mut draft = SettingsDraft::from_config(&Config::default());
+        assert_eq!(draft.backend, Backend::Hook);
+        assert!(draft.restart_elevated_available());
+        draft.backend = Backend::Tsf;
+        assert!(!draft.restart_elevated_available());
+    }
+
+    #[test]
+    fn portable_config_resolves_beside_exe_from_another_working_directory() {
+        let exe_dir = test_dir("portable_exe");
+        let cwd_dir = test_dir("portable_cwd");
+        let exe = exe_dir.join("sev-tray.exe");
+        let path = resolve_config_path(&exe);
+        assert_eq!(path, exe_dir.join("sev.json"));
+
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&cwd_dir).unwrap();
+        let relocated = resolve_config_path(&exe);
+        let (mut controller, draft, _) = SettingsController::open(relocated.clone());
+        controller.commit(&draft, |_| Ok(())).unwrap();
+        std::env::set_current_dir(previous).unwrap();
+
+        assert_eq!(relocated, exe_dir.join("sev.json"));
+        assert!(exe_dir.join("sev.json").is_file());
+        assert!(!cwd_dir.join("sev.json").exists());
+        assert_eq!(Path::new(&relocated).parent(), Some(exe_dir.as_path()));
+    }
+}

@@ -14,7 +14,10 @@ use windows::Win32::Foundation::{
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION,
     REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
@@ -24,7 +27,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr,
+    ITfInputProcessorProfileMgr, TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ENABLED,
+    TF_PROFILETYPE_INPUTPROCESSOR,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, Result as WinResult};
 
@@ -537,6 +541,44 @@ pub fn tip_registered() -> bool {
     hklm || hkcu
 }
 
+/// Reports whether the S-EV TIP profile is both registered and enabled in Windows. A registered
+/// but disabled profile still returns false: the user must enable S-EV in Windows Settings.
+/// `tip_registered()` remains the separate registration-only check.
+pub fn tip_enabled() -> bool {
+    // SAFETY: balances CoUninitialize only when this call initialized COM on this thread.
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = tip_enabled_inner();
+    if initialized {
+        // SAFETY: matches the successful CoInitializeEx above on this same thread.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn tip_enabled_inner() -> bool {
+    let Ok(profiles) = RealSystem.create_profile_manager() else {
+        return false;
+    };
+    let mut profile = TF_INPUTPROCESSORPROFILE::default();
+    // SAFETY: GUID pointers outlive the call; COM is initialized by `tip_enabled`.
+    let found = unsafe {
+        profiles.GetProfile(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            LANGID_VI_VN,
+            &tip_clsid(),
+            &tip_profile(),
+            HKL::default(),
+            &mut profile,
+        )
+    }
+    .is_ok();
+    found && profile_flags_enabled(profile.dwFlags)
+}
+
+fn profile_flags_enabled(flags: u32) -> bool {
+    flags & TF_IPP_FLAG_ENABLED != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,6 +972,14 @@ mod tests {
                 format!("delete_hkcu:{}", clsid_registry_subkey()),
             ]
         );
+    }
+
+    #[test]
+    fn profile_must_have_the_enabled_flag() {
+        assert!(!profile_flags_enabled(0));
+        assert!(profile_flags_enabled(TF_IPP_FLAG_ENABLED));
+        assert!(profile_flags_enabled(TF_IPP_FLAG_ENABLED | 1));
+        assert!(!profile_flags_enabled(1));
     }
 
     #[test]
