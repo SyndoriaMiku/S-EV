@@ -23,7 +23,13 @@ struct Letter {
 
 impl Letter {
     fn new(base: char, upper: bool) -> Self {
-        Self { base, shape: Shape::Plain, stroke: false, upper, from_w: false }
+        Self {
+            base,
+            shape: Shape::Plain,
+            stroke: false,
+            upper,
+            from_w: false,
+        }
     }
 
     fn is_vowel(&self) -> bool {
@@ -95,7 +101,13 @@ fn tone_target(letters: &[Letter]) -> Option<usize> {
         .rev()
         .copied()
         .find(|&i| letters[i].shape != Shape::Plain)
-        .or_else(|| if run.len() == 3 { Some(run[1]) } else { run.first().copied() })
+        .or_else(|| {
+            if run.len() == 3 {
+                Some(run[1])
+            } else {
+                run.first().copied()
+            }
+        })
 }
 
 fn vowel_char(base: char, shape: Shape, tone: Option<Tone>) -> char {
@@ -151,13 +163,21 @@ impl Word {
     fn key_w(&mut self, upper: bool) {
         let run = vowel_run(&self.letters);
         if run.is_empty() {
-            if self.letters.last().is_some_and(|l| l.base == 'w' && l.from_w) {
+            if self
+                .letters
+                .last()
+                .is_some_and(|l| l.base == 'w' && l.from_w)
+            {
                 // `www` ends as a single `w`, per the design table.
                 return;
             } else if self.letters.iter().any(|l| l.base == 'w') {
                 self.letters.push(Letter::new('w', upper));
             } else {
-                self.letters.push(Letter { shape: Shape::Horn, from_w: true, ..Letter::new('u', upper) });
+                self.letters.push(Letter {
+                    shape: Shape::Horn,
+                    from_w: true,
+                    ..Letter::new('u', upper)
+                });
             }
             return;
         }
@@ -167,7 +187,10 @@ impl Word {
             .copied()
             .filter(|&i| {
                 let l = self.letters[i];
-                matches!((l.base, l.shape), ('a', Shape::Breve) | ('o' | 'u', Shape::Horn))
+                matches!(
+                    (l.base, l.shape),
+                    ('a', Shape::Breve) | ('o' | 'u', Shape::Horn)
+                )
             })
             .collect();
         if !undo.is_empty() {
@@ -231,8 +254,15 @@ impl Word {
 
     /// `dd` strokes the leading `d`; a third `d` undoes the stroke.
     fn key_d(&mut self, upper: bool) {
-        let end = self.letters.iter().position(Letter::is_vowel).unwrap_or(self.letters.len());
-        if let Some(i) = self.letters[..end].iter().position(|l| l.base == 'd' && l.stroke) {
+        let end = self
+            .letters
+            .iter()
+            .position(Letter::is_vowel)
+            .unwrap_or(self.letters.len());
+        if let Some(i) = self.letters[..end]
+            .iter()
+            .position(|l| l.base == 'd' && l.stroke)
+        {
             self.letters[i].stroke = false;
             self.letters.push(Letter::new('d', upper));
         } else if let Some(i) = self.letters[..end].iter().position(|l| l.base == 'd') {

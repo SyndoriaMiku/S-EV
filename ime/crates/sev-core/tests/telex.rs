@@ -120,21 +120,12 @@ fn word_buffer_returns_display_and_reflects_backspace() {
 
 #[test]
 fn fourth_repeat_starts_new_sequence() {
-    check(&[
-        ("aaaa", "aâ"),
-        ("eeee", "eê"),
-        ("oooo", "oô"),
-    ]);
+    check(&[("aaaa", "aâ"), ("eeee", "eê"), ("oooo", "oô")]);
 }
 
 #[test]
 fn non_ascii_letters_are_literal_and_kept_in_word() {
-    check(&[
-        ("ư", "ư"),
-        ("Ư", "Ư"),
-        ("bưa", "bưa"),
-        ("đà", "đà"),
-    ]);
+    check(&[("ư", "ư"), ("Ư", "Ư"), ("bưa", "bưa"), ("đà", "đà")]);
 
     for c in ['ư', 'Ư', 'đ', 'é', 'Ế', 'ữ', 'ß', 'ñ'] {
         assert!(!is_boundary(c), "{c:?} is a letter, not a boundary");
@@ -144,7 +135,11 @@ fn non_ascii_letters_are_literal_and_kept_in_word() {
 
     let mut wb = WordBuffer::default();
     wb.push('b');
-    assert_eq!(wb.push('ư'), "bư", "non-ASCII letter must stay in the active word");
+    assert_eq!(
+        wb.push('ư'),
+        "bư",
+        "non-ASCII letter must stay in the active word"
+    );
     assert_eq!(wb.push('a'), "bưa");
 }
 
