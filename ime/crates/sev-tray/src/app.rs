@@ -541,6 +541,7 @@ struct TrayApp {
     window_visible: bool,
     shutdown: bool,
     window_sized: bool,
+    hide_frames: u8,
     section: SettingsSection,
     evkey_path: Option<PathBuf>,
     error: Option<String>,
@@ -696,6 +697,7 @@ impl TrayApp {
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.tsf_state = self.tsf_admin.state();
+        self.hide_frames = 0;
         self.apply_window_size(ctx);
         self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1369,6 +1371,10 @@ impl eframe::App for TrayApp {
                 .input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
             self.ensure_window_size(ui.ctx(), actual);
             self.draw_settings(ui);
+        } else if self.hide_frames > 0 {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_frames -= 1;
         }
     }
 }
@@ -1403,6 +1409,7 @@ pub fn run() -> Result<(), String> {
         window_visible: false,
         shutdown: false,
         window_sized: false,
+        hide_frames: 3,
         section: SettingsSection::default(),
         evkey_path: crate::evkey::find_setting_path(),
         error: None,
