@@ -60,6 +60,7 @@ fn round_trip_preserves_values_with_normalized_exclusions() {
         backend: Backend::Tsf,
         excluded_apps: vec!["  Code.EXE ".into(), "devenv.exe".into()],
         toggle_hotkey: Some("Ctrl+Shift+V".into()),
+        start_with_windows: false,
     };
     save(&path, &config).unwrap();
     let result = load(&path);

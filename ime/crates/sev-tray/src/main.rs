@@ -2,9 +2,13 @@
 
 mod app;
 mod backend;
+mod evkey;
+mod picker;
 mod settings;
 mod single_instance;
+mod startup;
 mod tsf_admin;
+mod update;
 
 fn main() {
     if let Some(action) = std::env::args()

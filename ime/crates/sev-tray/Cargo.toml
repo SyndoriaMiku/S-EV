@@ -9,5 +9,6 @@ sev-config = { path = "../sev-config" }
 sev-hook = { path = "../sev-hook" }
 sev-tsf = { path = "../sev-tsf" }
 eframe.workspace = true
+serde_json = "1"
 tray-icon.workspace = true
 windows.workspace = true

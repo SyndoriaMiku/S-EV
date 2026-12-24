@@ -26,7 +26,7 @@ fn spec_examples() {
         ("chowf", "chờ"),
         ("aaa", "aa"),
         ("dd", "đ"),
-        ("w", "ư"),
+        ("w", "w"),
         ("Thuowngf", "Thường"),
     ]);
 }
@@ -37,7 +37,23 @@ fn flexible_order_placement() {
         ("dangd", "đang"),
         ("nguoiwf", "người"),
         ("duowcj", "dược"),
-        ("tw", "tư"),
+        ("tuw", "tư"),
+    ]);
+}
+
+#[test]
+fn simple_telex_keeps_standalone_w_literal() {
+    check(&[
+        ("w", "w"),
+        ("ww", "ww"),
+        ("www", "www"),
+        ("tw", "tw"),
+        ("wa", "wa"),
+        ("aw", "ă"),
+        ("ow", "ơ"),
+        ("uw", "ư"),
+        ("uow", "ươ"),
+        ("new", "new"),
     ]);
 }
 
@@ -73,7 +89,7 @@ fn repeated_keys_reverse() {
         ("eee", "ee"),
         ("ooo", "oo"),
         ("ddd", "dd"),
-        ("www", "w"),
+        ("www", "www"),
     ]);
 }
 
@@ -82,13 +98,48 @@ fn tone_keys_and_z() {
     check(&[
         ("as", "á"),
         ("asf", "à"),
-        ("ass", "á"),
-        ("asff", "à"),
+        ("ass", "as"),
+        ("asff", "af"),
         ("asfs", "á"),
         ("asz", "a"),
         ("az", "a"),
         ("z", "z"),
         ("s", "s"),
+    ]);
+}
+
+#[test]
+fn repeated_tone_key_cancels_tone_and_types_the_key() {
+    check(&[
+        ("ses", "sé"),
+        ("sess", "ses"),
+        ("sessi", "sesi"),
+        ("session", "sesion"),
+        ("ASS", "AS"),
+    ]);
+}
+
+#[test]
+fn closed_syllables_put_the_tone_on_the_last_vowel() {
+    check(&[
+        ("ddoanj", "đoạn"),
+        ("toans", "toán"),
+        ("toanf", "toàn"),
+        ("toanr", "toản"),
+        ("toanx", "toãn"),
+        ("hoangf", "hoàng"),
+        ("hoangx", "hoãng"),
+        ("hoangr", "hoảng"),
+        ("hoangj", "hoạng"),
+        ("loangx", "loãng"),
+        ("hoachj", "hoạch"),
+        ("huynhf", "huỳnh"),
+        ("quynhf", "quỳnh"),
+        ("thoaij", "thoại"),
+        ("hoas", "hóa"),
+        ("thuyr", "thủy"),
+        ("giauf", "giàu"),
+        ("quans", "quán"),
     ]);
 }
 

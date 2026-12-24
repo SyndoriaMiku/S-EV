@@ -19,7 +19,6 @@ use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Input::Ime::ImmIsIME;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, ToUnicodeEx,
@@ -587,8 +586,10 @@ fn translate(vk: u32, scan: u32, window: isize, modifiers: &ModifierState) -> (O
     // SAFETY: reads the keyboard layout of `thread`; no side effects.
     let layout = unsafe { GetKeyboardLayout(thread) };
     let lang_id = layout.0 as usize as u16;
-    // SAFETY: queries the IME state of `layout`; no side effects.
-    if !is_supported_layout(lang_id) || unsafe { ImmIsIME(layout) }.as_bool() {
+    // Do not gate this on ImmIsIME: on at least one Windows 11 machine it returns TRUE for the
+    // standard US layout (0x04090409), which rejected every key. The primary-language whitelist
+    // excludes other-language layouts and IMEs.
+    if !is_supported_layout(lang_id) {
         return (None, false);
     }
     let state = modifiers.keyboard_state();
@@ -605,7 +606,7 @@ fn translate(vk: u32, scan: u32, window: isize, modifiers: &ModifierState) -> (O
         .unwrap_or((None, false))
 }
 
-/// Accepts English and Vietnamese keyboard layout primary languages. Other layouts and IMEs pass.
+/// Accepts English and Vietnamese keyboard layout primary languages. Other layouts pass.
 pub fn is_supported_layout(lang_id: u16) -> bool {
     matches!(lang_id & 0x03ff, 0x0009 | 0x002A)
 }

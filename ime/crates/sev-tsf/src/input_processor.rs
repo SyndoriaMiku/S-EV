@@ -27,13 +27,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
-    ITfEditSession, ITfEditSession_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfSource,
+    ITfEditSession, ITfEditSession_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
     ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfThreadMgr, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_DEFAULT_SELECTION, TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
+use windows::core::{BOOL, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::com_server::{LiveGuard, module_path};
 
@@ -345,7 +345,6 @@ struct Meta {
     tid: u32,
     last_context: Option<ITfContext>,
     composition: Option<ITfComposition>,
-    key_cookie: Option<u32>,
     thread_mgr: Option<ITfThreadMgr>,
     pending: Option<PendingKey>,
     foreground: Option<(isize, Option<String>)>,
@@ -1113,7 +1112,12 @@ fn composition_terminated(shared: &Rc<Shared>) -> Result<()> {
     Ok(())
 }
 
-fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
+fn activate_with(
+    shared: &Rc<Shared>,
+    ptim: Option<&ITfThreadMgr>,
+    tid: u32,
+    sink: Option<ITfKeyEventSink>,
+) -> Result<()> {
     if blocked_owner(shared) {
         return Err(E_UNEXPECTED.into());
     }
@@ -1121,15 +1125,12 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
         return Ok(());
     }
     let _ = current_config(shared)?;
-    let mut cookie = None;
     let mut thread_mgr = None;
-    if let Some(tim) = ptim {
-        let source: ITfSource = tim.cast()?;
-        let sink: ITfKeyEventSink = CallbackSink::new_object(shared.clone()).into();
-        let sink_unknown: IUnknown = sink.cast()?;
-        // SAFETY: thread manager is live; the sink is alive through the AdviseSink call.
-        let advised = unsafe { source.AdviseSink(&ITfKeyEventSink::IID, &sink_unknown) }?;
-        cookie = Some(advised);
+    if let (Some(tim), Some(sink)) = (ptim, sink) {
+        let key_event_mgr: ITfKeystrokeMgr = tim.cast()?;
+        // SAFETY: the thread manager is live and the sink stays alive through the advise call
+        // (TSF holds its own reference after AdviseKeyEventSink succeeds).
+        unsafe { key_event_mgr.AdviseKeyEventSink(tid, &sink, true) }?;
         thread_mgr = Some(tim.clone());
     }
     {
@@ -1139,7 +1140,6 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
         meta.composition = None;
         meta.pending = None;
         meta.foreground = None;
-        meta.key_cookie = cookie;
         meta.thread_mgr = thread_mgr;
     }
     lock_service(shared)?.reset();
@@ -1152,14 +1152,14 @@ fn deactivate(shared: &Rc<Shared>) -> Result<()> {
         return Err(E_UNEXPECTED.into());
     }
     shared.active.store(false, Ordering::SeqCst);
-    let (thread_mgr, cookie) = {
+    let (thread_mgr, tid) = {
         let mut meta = lock_meta(shared)?;
-        (meta.thread_mgr.take(), meta.key_cookie.take())
+        (meta.thread_mgr.take(), meta.tid)
     };
-    if let (Some(tim), Some(cookie)) = (thread_mgr, cookie) {
-        if let Ok(source) = tim.cast::<ITfSource>() {
-            // SAFETY: cookie came from AdviseSink on this same source.
-            let _ = unsafe { source.UnadviseSink(cookie) };
+    if let Some(tim) = thread_mgr {
+        if let Ok(key_event_mgr) = tim.cast::<ITfKeystrokeMgr>() {
+            // SAFETY: tid was used to advise this sink on the same thread manager.
+            let _ = unsafe { key_event_mgr.UnadviseKeyEventSink(tid) };
         }
     }
     let context = lock_meta(shared)?.last_context.clone();
@@ -1198,7 +1198,8 @@ impl Drop for Tip {
 
 impl ITfTextInputProcessor_Impl for Tip_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid))
+        let sink: ITfKeyEventSink = self.to_interface();
+        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid, Some(sink)))
     }
     fn Deactivate(&self) -> Result<()> {
         guard_result(|| deactivate(&self.shared))
@@ -1207,47 +1208,12 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
 
 impl ITfTextInputProcessorEx_Impl for Tip_Impl {
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
-        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid))
+        let sink: ITfKeyEventSink = self.to_interface();
+        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid, Some(sink)))
     }
 }
 
 impl ITfKeyEventSink_Impl for Tip_Impl {
-    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
-        guard_result(|| key_set_focus(&self.shared, fforeground))
-    }
-    fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| key_test_down(&self.shared, pic, wparam, lparam))
-    }
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| key_down(&self.shared, pic, wparam, lparam))
-    }
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-}
-
-#[implement(ITfKeyEventSink)]
-struct CallbackSink {
-    shared: Rc<Shared>,
-    _live: LiveGuard,
-}
-
-impl CallbackSink {
-    fn new_object(shared: Rc<Shared>) -> Self {
-        Self {
-            shared,
-            _live: LiveGuard::new(),
-        }
-    }
-}
-
-impl ITfKeyEventSink_Impl for CallbackSink_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         guard_result(|| key_set_focus(&self.shared, fforeground))
     }
@@ -1855,7 +1821,7 @@ mod tests {
 
     fn activated_shared(config_path: Option<PathBuf>) -> Rc<Shared> {
         let shared = Rc::new(Shared::new(config_path));
-        activate_with(&shared, None, 9).unwrap();
+        activate_with(&shared, None, 9, None).unwrap();
         shared
     }
 
@@ -2055,6 +2021,7 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                start_with_windows: false,
             },
         )
         .unwrap();
@@ -2362,6 +2329,7 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                start_with_windows: false,
             },
         )
         .unwrap();

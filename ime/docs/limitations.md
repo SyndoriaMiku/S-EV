@@ -17,6 +17,53 @@ Verification already performed:
 - Task 7 verified the release x64 `sev-tray.exe` and `sev_tsf.dll` are x64 PE
   files and that `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- Live follow-up (2026-12-24, physical keyboard): Hook passed ordinary and
+  elevated Notepad checks (`tieengs` → `tiếng`, `thuowngf` → `thường`,
+  `hoaf` → `hòa`, `thuys` → `thúy`, `khoer` → `khỏe`, `dd` → `đ`), Backspace
+  exactly once (`abc` → `ab`), and physical Ctrl+A pass-through. This check
+  also found and fixed a live-only `ImmIsIME` false positive for the US layout.
+- Live TSF follow-up registered the production DLL machine-wide and exposed
+  three fixes: the `en-US` substitute layout is now passed to `RegisterProfile`
+  (so the entry appears under English (United States) as S-EV Vietnamese),
+  key events are advised through `ITfKeystrokeMgr::AdviseKeyEventSink` on the
+  TIP object itself, and the tray helper initializes COM before calling the DLL
+  export. Real TSF typing was then verified in a Win32 edit control:
+  `ddoanj` → `đoạn`, `sess` → `ses`, `session` → `sesion`, `hoaf` → `hòa`,
+  `tieengs` → `tiếng`, `thuowngf` → `thường`, `toans` → `toán`.
+  Synthetic key injection did not reach the TSF key sink in the Windows 11
+  Notepad host before the Notepad automation could be completed, so Notepad TSF
+  typing remains a manual check.
+- Live follow-up fixes to the shared Telex engine (both backends): repeating
+  the active tone key now cancels the tone and types that key literally
+  (`sé` + `s` → `ses`), and closed syllables place the tone on the last vowel
+  (`ddoanj` → `đoạn`, `toans` → `toán`, `hoangf` → `hoàng`, `thuyr` → `thủy`).
+  EVKey `setting.tree` compatibility was added as a one-time import for the app
+  exclusion list: parse `special_cases` (`vn=2`), `blacklist`, `off_vn`,
+  `on_vn` and add those apps to S-EV; S-EV does not write EVKey's file. The
+  parser was checked against the 99 apps in `original/setting.tree`.
+- Live follow-up switched the engine to simple Telex: standalone `w` stays `w`
+  (`w`, `tw`, `new` unchanged) while `aw`/`ow`/`uw` still produce `ă`/`ơ`/`ư`.
+  Hook was checked in Chrome textarea, contenteditable and address-bar fields:
+  `tieengs` → `tiếng`, Backspace → `tiêng`; `ddoanj` → `đoạn`, Backspace →
+  `đoan`; Chrome also handled the `aaa`/`tiếng`/`thuowngf` replacements.
+  The reported Edge/Chrome Backspace double-delete has not reproduced yet.
+- Live UI checks: tray icon assets render E (blue) / V (orange) and update with
+  the saved enabled state; single left click toggles E/V; double click opens
+  the full settings window; right click opens the focused compact panel and a
+  second right click hides it; the hotkey card checkboxes/key box and the
+  System auto-start toggle were exercised. Auto-start writes
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\S-EV` with
+  `"sev-tray.exe" --silent` and removes it when disabled.
+- Live UI follow-up: removed the footer config path and extra helper copy,
+  simplified **Thông tin** to name/version/update, added the press-and-drag
+  window picker (**Kéo chọn cửa sổ**, tested by dragging onto Notepad and saving
+  `notepad.exe`), and kept EVKey compatibility as a one-time **Nhập từ EVKey**
+  import. The update button was checked against GitHub's Release API.
+- Compact tray panel follow-up: right-click now shows the panel as a borderless
+  tool window (`WS_EX_TOOLWINDOW`, no taskbar button/Alt-Tab entry), brings it to
+  the foreground even when another app was active, and hides it when clicking
+  outside or pressing Esc. Double-click still restores the normal settings
+  window in the taskbar.
 
 ## Hook backend (`backend: "hook"`)
 
@@ -41,11 +88,14 @@ Verification already performed:
 
 ### Keyboard layouts and other IMEs
 
-- Hook checks the foreground window's keyboard layout. It only translates keys
+- Hook checks the foreground window's keyboard layout and only translates keys
   when the layout's primary language is English (`0x09`) or Vietnamese
-  (`0x2A`) and the layout is not an IME (`ImmIsIME`). Any other layout, or an
-  active third-party IME, makes Hook pass keys through and clear its word
+  (`0x2A`). Any other layout makes Hook pass keys through and clear its word
   state. Language switching is not handled as a word boundary translation.
+  Do not run another TSF IME (such as EVKey) while using Hook: on Windows 11
+  `ImmIsIME` returned TRUE for the standard US layout (`0x04090409`) on the
+  development machine, so Hook does not use that API and cannot detect a
+  second TSF TIP registered under English (United States).
 - Keys are translated with `ToUnicodeEx` using the foreground thread's layout.
   Modifier/chord checks read async key state (`GetAsyncKeyState`, plus
   `LLKHF_ALTDOWN` for Alt) and build an explicit 256-byte keyboard-state buffer
@@ -222,7 +272,13 @@ Verification already performed:
   history that ignores `sev-tray.exe`; it captures the last other foreground
   app, so a very short-lived window may not be the one recorded. Type the
   executable name manually if the wrong app is captured. Exclusion matching is
-  by ASCII-lowercased basename only.
+  by ASCII-lowercased basename only. EVKey compatibility reads either its
+  registered `InprocServer32` folder or `EVKEY_DIR`/`EVKEY_PATH`/standard
+  folders; it only imports EVKey `special_cases` entries with `vn=2` (plus
+  `blacklist`/`off_vn`, minus `on_vn`/`vn=1`) and only adds/updates `vn=2`
+  entries when writing back, leaving other EVKey per-app options untouched.
+  Close EVKey before writing its `setting.tree` so EVKey does not overwrite the
+  change on exit.
 - Hotkey registration is process-wide through `RegisterHotKey`. A conflicting
   hotkey is reported and the previous hotkey stays registered. Hotkey changes
   apply in both Hook and TSF modes; an empty field means no hotkey. A
