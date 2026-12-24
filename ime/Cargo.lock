@@ -100,6 +100,8 @@ dependencies = [
 name = "sev-tsf"
 version = "0.1.0"
 dependencies = [
+ "sev-config",
+ "sev-core",
  "windows",
  "windows-core",
 ]

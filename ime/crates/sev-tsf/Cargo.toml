@@ -8,5 +8,7 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+sev-config = { path = "../sev-config" }
+sev-core = { path = "../sev-core" }
 windows.workspace = true
 windows-core.workspace = true
