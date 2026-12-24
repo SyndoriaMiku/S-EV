@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "sev-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3267,11 +3267,11 @@ dependencies = [
 
 [[package]]
 name = "sev-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "sev-hook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sev-config",
  "sev-core",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "sev-tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "serde_json",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "sev-tsf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sev-config",
  "sev-core",
