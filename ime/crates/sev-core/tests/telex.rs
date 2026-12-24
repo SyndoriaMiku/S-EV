@@ -82,13 +82,48 @@ fn tone_keys_and_z() {
     check(&[
         ("as", "á"),
         ("asf", "à"),
-        ("ass", "á"),
-        ("asff", "à"),
+        ("ass", "as"),
+        ("asff", "af"),
         ("asfs", "á"),
         ("asz", "a"),
         ("az", "a"),
         ("z", "z"),
         ("s", "s"),
+    ]);
+}
+
+#[test]
+fn repeated_tone_key_cancels_tone_and_types_the_key() {
+    check(&[
+        ("ses", "sé"),
+        ("sess", "ses"),
+        ("sessi", "sesi"),
+        ("session", "sesion"),
+        ("ASS", "AS"),
+    ]);
+}
+
+#[test]
+fn closed_syllables_put_the_tone_on_the_last_vowel() {
+    check(&[
+        ("ddoanj", "đoạn"),
+        ("toans", "toán"),
+        ("toanf", "toàn"),
+        ("toanr", "toản"),
+        ("toanx", "toãn"),
+        ("hoangf", "hoàng"),
+        ("hoangx", "hoãng"),
+        ("hoangr", "hoảng"),
+        ("hoangj", "hoạng"),
+        ("loangx", "loãng"),
+        ("hoachj", "hoạch"),
+        ("huynhf", "huỳnh"),
+        ("quynhf", "quỳnh"),
+        ("thoaij", "thoại"),
+        ("hoas", "hóa"),
+        ("thuyr", "thủy"),
+        ("giauf", "giàu"),
+        ("quans", "quán"),
     ]);
 }
 

@@ -94,20 +94,29 @@ fn vowel_run(letters: &[Letter]) -> Vec<usize> {
     (start..=end).collect()
 }
 
-/// Old-style tone placement: shaped vowel first, then the middle of three, then the first.
+/// Vietnamese tone placement: shaped vowel first; then final vowel of a closed
+/// syllable; then the middle of an open three-vowel run; then the old-style first vowel.
 fn tone_target(letters: &[Letter]) -> Option<usize> {
     let run = vowel_run(letters);
-    run.iter()
+    if run.is_empty() {
+        return None;
+    }
+    if let Some(&i) = run
+        .iter()
         .rev()
-        .copied()
-        .find(|&i| letters[i].shape != Shape::Plain)
-        .or_else(|| {
-            if run.len() == 3 {
-                Some(run[1])
-            } else {
-                run.first().copied()
-            }
-        })
+        .find(|&&i| letters[i].shape != Shape::Plain)
+    {
+        return Some(i);
+    }
+    let closed = run[run.len() - 1] + 1 < letters.len();
+    if closed {
+        return run.last().copied();
+    }
+    if run.len() == 3 {
+        Some(run[1])
+    } else {
+        run.first().copied()
+    }
 }
 
 fn vowel_char(base: char, shape: Shape, tone: Option<Tone>) -> char {
@@ -146,8 +155,14 @@ impl Word {
         let lower = c.to_ascii_lowercase();
         let vowel_seen = self.letters.iter().any(Letter::is_vowel);
         if let Some(t) = Tone::from_key(lower).filter(|_| vowel_seen) {
-            // Last distinct tone wins; repeating the active tone is a no-op.
-            self.tone = Some(t);
+            if self.tone == Some(t) {
+                // Repeating the active tone key cancels the tone and types the key literally.
+                self.tone = None;
+                self.letters.push(Letter::new(lower, upper));
+            } else {
+                // A different tone key replaces the active tone.
+                self.tone = Some(t);
+            }
         } else if lower == 'z' && vowel_seen {
             self.tone = None;
         } else {
