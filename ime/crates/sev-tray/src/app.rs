@@ -6,8 +6,13 @@ use std::time::Duration;
 use eframe::egui;
 use sev_config::{Backend, Config};
 use sev_hook::ElevationError;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOW,
+    SetForegroundWindow, ShowWindow,
+};
+use windows::core::PCWSTR;
 
 use crate::backend::{BackendManager, BackendOps, SystemOps};
 use crate::settings::{
@@ -19,9 +24,9 @@ use crate::single_instance::{
 };
 use crate::tsf_admin::{self, SystemTsfAdmin, TsfAdminAction, TsfAdminOps, TsfState};
 
-const MENU_SETTINGS: &str = "sev-open-settings";
-const MENU_TOGGLE: &str = "sev-toggle-input";
-const MENU_EXIT: &str = "sev-exit";
+const TRAY_ICON_V: &[u8] = include_bytes!("../assets/tray-v.rgba");
+const TRAY_ICON_E: &[u8] = include_bytes!("../assets/tray-e.rgba");
+const TRAY_ICON_SIZE: u32 = 32;
 
 const BG: egui::Color32 = egui::Color32::from_rgb(18, 20, 19);
 const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 23);
@@ -35,6 +40,7 @@ const TEXT: egui::Color32 = egui::Color32::from_rgb(236, 233, 223);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(154, 159, 149);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(224, 118, 86);
 const ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(24, 17, 14);
+const E_BLUE: egui::Color32 = egui::Color32::from_rgb(46, 123, 192);
 const SUCCESS: egui::Color32 = egui::Color32::from_rgb(137, 181, 140);
 const WARNING: egui::Color32 = egui::Color32::from_rgb(221, 177, 99);
 const DANGER: egui::Color32 = egui::Color32::from_rgb(226, 117, 108);
@@ -61,61 +67,50 @@ impl SettingsSection {
     }
 }
 
-struct MenuIds {
-    settings: MenuId,
-    toggle: MenuId,
-    exit: MenuId,
+fn tray_icon(enabled: bool) -> Result<Icon, String> {
+    let rgba = if enabled { TRAY_ICON_V } else { TRAY_ICON_E };
+    Icon::from_rgba(rgba.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+        .map_err(|err| format!("could not create tray icon: {err}"))
 }
 
-impl Default for MenuIds {
-    fn default() -> Self {
-        Self {
-            settings: MenuId::new(MENU_SETTINGS),
-            toggle: MenuId::new(MENU_TOGGLE),
-            exit: MenuId::new(MENU_EXIT),
-        }
-    }
-}
-
-fn create_tray() -> Result<(TrayIcon, MenuIds), String> {
-    let menu = Menu::new();
-    let settings = MenuItem::with_id(MENU_SETTINGS, "Open settings", true, None);
-    let toggle = MenuItem::with_id(MENU_TOGGLE, "Toggle Vietnamese input", true, None);
-    let separator = PredefinedMenuItem::separator();
-    let exit = MenuItem::with_id(MENU_EXIT, "Exit", true, None);
-    menu.append_items(&[&settings, &toggle, &separator, &exit])
-        .map_err(|err| format!("could not build tray menu: {err}"))?;
-    let ids = MenuIds {
-        settings: settings.id().clone(),
-        toggle: toggle.id().clone(),
-        exit: exit.id().clone(),
+fn activate_own_window() {
+    let title: Vec<u16> = "S-EV Bộ gõ Tiếng Việt"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let class: Vec<u16> = "Window Class".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both pointers are valid NUL-terminated UTF-16 string literals.
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) }) else {
+        return;
     };
-
-    let mut rgba = vec![0u8; 16 * 16 * 4];
-    for y in 0..16 {
-        for x in 0..16 {
-            let index = (y * 16 + x) * 4;
-            let inside = (4..12).contains(&x) && (4..12).contains(&y);
-            let (r, g, b) = if inside {
-                (255, 255, 255)
-            } else {
-                (24, 94, 180)
-            };
-            rgba[index] = r;
-            rgba[index + 1] = g;
-            rgba[index + 2] = b;
-            rgba[index + 3] = 255;
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: hwnd belongs to this process; attaching to the current foreground thread
+    // lets SetForegroundWindow bring the tray window forward when Windows foreground lock is active.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let current_thread = GetCurrentThreadId();
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            let _ = AttachThreadInput(current_thread, foreground_thread, true);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
     }
-    let icon = Icon::from_rgba(rgba, 16, 16)
-        .map_err(|err| format!("could not create tray icon: {err}"))?;
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+}
+
+fn create_tray(enabled: bool) -> Result<TrayIcon, String> {
+    let icon = tray_icon(enabled)?;
+    TrayIconBuilder::new()
         .with_tooltip("S-EV IME")
         .with_icon(icon)
         .build()
-        .map_err(|err| format!("could not create tray icon: {err}"))?;
-    Ok((tray, ids))
+        .map_err(|err| format!("could not create tray icon: {err}"))
 }
 
 fn apply_services_with_diagnostic<H: HotkeyApi, O: BackendOps>(
@@ -241,11 +236,15 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn surface<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = (ui.available_width() - 36.0).max(0.0);
     egui::Frame::new()
         .fill(SURFACE)
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(18, 16))
-        .show(ui, add)
+        .show(ui, |ui| {
+            ui.set_min_width(width);
+            add(ui)
+        })
         .inner
 }
 
@@ -356,6 +355,144 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: &mut bool) {
     });
 }
 
+fn split_hotkey(input: &str) -> (bool, bool, bool, bool, String) {
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut win = false;
+    let mut key = String::new();
+    for raw in input.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" => alt = true,
+            "win" | "windows" => win = true,
+            _ if key.is_empty() => key = token.to_ascii_uppercase(),
+            _ => {}
+        }
+    }
+    (ctrl, shift, alt, win, key)
+}
+
+fn compose_hotkey(ctrl: bool, shift: bool, alt: bool, win: bool, key: &str) -> String {
+    let key = key.trim().to_ascii_uppercase();
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    if !key.is_empty() {
+        parts.push(key.as_str());
+    }
+    parts.join("+")
+}
+
+fn modifier_checkbox(ui: &mut egui::Ui, label: &str, checked: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *checked = !*checked;
+            changed = true;
+        }
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            if *checked { ACCENT } else { INPUT_BG },
+        );
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0, if *checked { ACCENT } else { BORDER }),
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let stroke = egui::Stroke::new(2.0, ON_ACCENT);
+            let left = rect.left() + 4.5;
+            let middle = rect.left() + 8.0;
+            let right = rect.right() - 4.0;
+            let top = rect.top() + 4.5;
+            let bottom = rect.bottom() - 4.0;
+            painter.line_segment(
+                [
+                    egui::pos2(left, rect.center().y),
+                    egui::pos2(middle, bottom),
+                ],
+                stroke,
+            );
+            painter.line_segment([egui::pos2(middle, bottom), egui::pos2(right, top)], stroke);
+        }
+        let label_response = ui
+            .add(
+                egui::Label::new(egui::RichText::new(label).size(13.5).color(TEXT))
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if label_response.clicked() {
+            *checked = !*checked;
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn hotkey_editor(ui: &mut egui::Ui, value: &mut String) {
+    let (mut ctrl, mut shift, mut alt, mut win, mut key) = split_hotkey(value);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        changed |= modifier_checkbox(ui, "Ctrl", &mut ctrl);
+        changed |= modifier_checkbox(ui, "Shift", &mut shift);
+        changed |= modifier_checkbox(ui, "Alt", &mut alt);
+        changed |= modifier_checkbox(ui, "Win", &mut win);
+        ui.label(egui::RichText::new("+").size(15.0).color(MUTED));
+        let mut key_text = key.clone();
+        egui::Frame::new()
+            .fill(INPUT_BG)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [92.0, 26.0],
+                    egui::TextEdit::singleline(&mut key_text)
+                        .frame(egui::Frame::NONE)
+                        .align(egui::Align2::CENTER_CENTER)
+                        .hint_text("Không")
+                        .font(strong_font(13.0)),
+                );
+            });
+        if key_text != key {
+            key = key_text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_uppercase()
+                .chars()
+                .take(3)
+                .collect();
+            changed = true;
+        }
+    });
+    if changed {
+        *value = compose_hotkey(ctrl, shift, alt, win, &key);
+    }
+}
+
 fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.5, color);
@@ -425,6 +562,198 @@ fn sidebar_item(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
         if selected { ACCENT } else { MUTED },
     );
     response.clicked()
+}
+
+#[derive(Clone, Copy)]
+enum PanelIcon {
+    Keyboard,
+    Apps,
+    Sliders,
+    Shield,
+    Power,
+    Info,
+}
+
+fn paint_panel_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    kind: PanelIcon,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.7, color);
+    match kind {
+        PanelIcon::Keyboard => {
+            let rect = egui::Rect::from_center_size(center, egui::vec2(22.0, 14.0));
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for row in 0..2 {
+                let y = center.y - 2.5 + row as f32 * 5.0;
+                for col in 0..3 {
+                    let x = center.x - 6.0 + col as f32 * 6.0;
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(2.2, 2.2)),
+                        egui::CornerRadius::same(1),
+                        color,
+                    );
+                }
+            }
+        }
+        PanelIcon::Apps => {
+            for (dx, dy) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0), (5.0, 5.0)] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center + egui::vec2(dx, dy), egui::vec2(7.0, 7.0)),
+                    egui::CornerRadius::same(2),
+                    color,
+                );
+            }
+        }
+        PanelIcon::Sliders => {
+            for (index, (knob, _)) in [(-4.0, -5.0), (5.0, 0.0), (-1.0, 5.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let y = center.y + (index as f32 - 1.0) * 6.0;
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 10.0, y),
+                        egui::pos2(center.x + 10.0, y),
+                    ],
+                    stroke,
+                );
+                painter.circle_filled(egui::pos2(knob, y), 2.6, color);
+            }
+        }
+        PanelIcon::Shield => {
+            let points = [
+                egui::pos2(center.x, center.y - 10.0),
+                egui::pos2(center.x + 9.0, center.y - 6.0),
+                egui::pos2(center.x + 7.5, center.y + 4.0),
+                egui::pos2(center.x, center.y + 10.0),
+                egui::pos2(center.x - 7.5, center.y + 4.0),
+                egui::pos2(center.x - 9.0, center.y - 6.0),
+                egui::pos2(center.x, center.y - 10.0),
+            ];
+            painter.add(egui::Shape::line(points.to_vec(), stroke));
+        }
+        PanelIcon::Power => {
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - 9.0),
+                    egui::pos2(center.x, center.y - 1.0),
+                ],
+                stroke,
+            );
+            let mut points = Vec::new();
+            for step in 0..=12 {
+                let angle = (-60.0 + step as f32 * 280.0 / 12.0).to_radians();
+                points.push(egui::pos2(
+                    center.x + angle.cos() * 8.5,
+                    center.y + angle.sin() * 8.5 + 1.0,
+                ));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+        }
+        PanelIcon::Info => {
+            painter.circle_stroke(center, 9.0, stroke);
+            painter.circle_filled(egui::pos2(center.x, center.y - 4.0), 1.4, color);
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - 1.0),
+                    egui::pos2(center.x, center.y + 5.0),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+fn compact_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    icon: PanelIcon,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let response = response.on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::NotAllowed
+    });
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(8),
+        if hovered { SURFACE_HOVER } else { SURFACE },
+    );
+    let icon_color = if !enabled {
+        MUTED
+    } else if hovered {
+        ACCENT
+    } else {
+        TEXT
+    };
+    let icon_center = egui::pos2(rect.center().x, rect.center().y - 8.0);
+    paint_panel_icon(painter, icon_center, icon, icon_color);
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 13.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        strong_font(11.5),
+        if enabled { TEXT } else { MUTED },
+    );
+    enabled && response.clicked()
+}
+
+fn compact_action_row(ui: &mut egui::Ui, icon: PanelIcon, label: &str) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), SURFACE);
+    }
+    paint_panel_icon(
+        ui.painter(),
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        icon,
+        if response.hovered() { ACCENT } else { MUTED },
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 32.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        TEXT,
+    );
+    response.clicked()
+}
+
+fn compact_segment(
+    ui: &mut egui::Ui,
+    text: &str,
+    selected: bool,
+    color: egui::Color32,
+    width: f32,
+) -> egui::Response {
+    let button = egui::Button::new(egui::RichText::new(text).font(strong_font(12.5)).color(
+        if selected {
+            egui::Color32::WHITE
+        } else {
+            MUTED
+        },
+    ))
+    .fill(if selected { color } else { SURFACE })
+    .stroke(egui::Stroke::NONE)
+    .corner_radius(6.0)
+    .min_size(egui::vec2(width, 28.0));
+    ui.add(button)
 }
 
 fn tooltip_text(config: &Config, error: Option<&str>, status: Option<&str>) -> String {
@@ -537,8 +866,14 @@ struct TrayApp {
     tsf_admin: SystemTsfAdmin,
     tsf_state: TsfState,
     tray: Option<TrayIcon>,
-    menu_ids: MenuIds,
     window_visible: bool,
+    compact_panel: bool,
+    compact_had_focus: bool,
+    compact_unfocused_ticks: u8,
+    focus_attempts: u8,
+    focus_delay: u8,
+    pending_tray_toggle: Option<std::time::Instant>,
+    suppress_tray_click_until: Option<std::time::Instant>,
     shutdown: bool,
     window_sized: bool,
     hide_frames: u8,
@@ -553,6 +888,9 @@ impl TrayApp {
         let text = tooltip_text(config, self.error.as_deref(), self.status.as_deref());
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(text));
+            if let Ok(icon) = tray_icon(config.enabled) {
+                let _ = tray.set_icon(Some(icon));
+            }
         }
     }
 
@@ -562,11 +900,15 @@ impl TrayApp {
             draft,
             backend,
             hotkeys,
+            exe,
             error,
             status,
             ..
         } = self;
-        let result = controller.commit(next, |config| apply_services(hotkeys, backend, config));
+        let result = controller.commit(next, |config| {
+            apply_services(hotkeys, backend, config)?;
+            crate::startup::apply(config.start_with_windows, exe)
+        });
         match result {
             Ok(config) => {
                 *draft = SettingsDraft::from_config(&config);
@@ -696,10 +1038,70 @@ impl TrayApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
+        self.open_settings_at(ctx, self.section);
+    }
+
+    fn open_settings_at(&mut self, ctx: &egui::Context, section: SettingsSection) {
         self.tsf_state = self.tsf_admin.state();
+        self.compact_panel = false;
+        self.compact_had_focus = false;
+        self.compact_unfocused_ticks = 0;
+        self.focus_attempts = 4;
+        self.focus_delay = 1;
         self.hide_frames = 0;
+        self.section = section;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
         self.apply_window_size(ctx);
         self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        self.compact_panel = false;
+        self.compact_had_focus = false;
+        self.compact_unfocused_ticks = 0;
+        self.focus_attempts = 0;
+        self.focus_delay = 0;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn apply_compact_window(&mut self, ctx: &egui::Context) {
+        const WIDTH: f32 = 360.0;
+        const HEIGHT: f32 = 466.0;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIDTH, HEIGHT)));
+        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+            let position = egui::pos2(
+                (monitor.x - WIDTH - 12.0).max(0.0),
+                (monitor.y - HEIGHT - 64.0).max(0.0),
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+    }
+
+    fn toggle_compact_panel(&mut self, ctx: &egui::Context) {
+        if self.compact_panel && self.window_visible {
+            self.hide_window(ctx);
+            return;
+        }
+        self.tsf_state = self.tsf_admin.state();
+        self.compact_panel = true;
+        self.compact_had_focus = false;
+        self.compact_unfocused_ticks = 0;
+        self.focus_attempts = 4;
+        self.focus_delay = 1;
+        self.hide_frames = 0;
+        self.window_visible = true;
+        self.apply_compact_window(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -718,37 +1120,54 @@ impl TrayApp {
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        let mut open = false;
-        let mut toggle = false;
-        let mut exit = false;
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.menu_ids.settings {
-                open = true;
-            } else if event.id == self.menu_ids.toggle {
-                toggle = true;
-            } else if event.id == self.menu_ids.exit {
-                exit = true;
-            }
-        }
+        let now = std::time::Instant::now();
+        let mut open_settings = false;
+        let mut toggle_compact = false;
+        let mut single_click = false;
+        let mut double_click = false;
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            } = event
-            {
-                open = true;
+            match event {
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => {
+                    if self
+                        .suppress_tray_click_until
+                        .is_some_and(|until| now < until)
+                    {
+                        continue;
+                    }
+                    single_click = true;
+                }
+                TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => {
+                    double_click = true;
+                }
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Right,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => {
+                    toggle_compact = true;
+                }
+                _ => {}
             }
         }
-        if open {
+        if double_click {
+            self.pending_tray_toggle = None;
+            self.suppress_tray_click_until = Some(now + Duration::from_millis(450));
+            open_settings = true;
+        } else if single_click {
+            self.pending_tray_toggle = Some(now);
+        }
+        if open_settings {
             self.show_settings(ctx);
         }
-        if toggle {
-            self.toggle_enabled();
-        }
-        if exit {
-            self.shutdown = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if toggle_compact {
+            self.toggle_compact_panel(ctx);
         }
     }
 
@@ -759,6 +1178,182 @@ impl TrayApp {
         }
         if toggled {
             self.toggle_enabled();
+        }
+    }
+
+    fn draw_compact_panel(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = root_ui.ctx().clone();
+        let mut toggle_enabled = false;
+        let mut set_backend = None;
+        let mut open_section = None;
+        let mut restart = false;
+        let mut exit = false;
+        {
+            let Self {
+                controller, draft, ..
+            } = self;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(CONTENT_BG)
+                        .inner_margin(egui::Margin::symmetric(16, 14)),
+                )
+                .show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("S-EV")
+                                .font(display_font(20.0))
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new("Bộ gõ Tiếng Việt")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if compact_segment(ui, "V", draft.enabled, ACCENT, 58.0).clicked()
+                            && !draft.enabled
+                        {
+                            toggle_enabled = true;
+                        }
+                        if compact_segment(ui, "E", !draft.enabled, E_BLUE, 58.0).clicked()
+                            && draft.enabled
+                        {
+                            toggle_enabled = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_segment(
+                                ui,
+                                "TSF",
+                                draft.backend == Backend::Tsf,
+                                ACCENT,
+                                58.0,
+                            )
+                            .clicked()
+                                && draft.backend != Backend::Tsf
+                            {
+                                set_backend = Some(Backend::Tsf);
+                            }
+                            if compact_segment(
+                                ui,
+                                "Hook",
+                                draft.backend == Backend::Hook,
+                                ACCENT,
+                                62.0,
+                            )
+                            .clicked()
+                                && draft.backend != Backend::Hook
+                            {
+                                set_backend = Some(Backend::Hook);
+                            }
+                        });
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Kiểu gõ").size(11.5).color(MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Telex đơn giản")
+                                    .font(strong_font(12.5))
+                                    .color(TEXT),
+                            );
+                        });
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Bảng mã").size(11.5).color(MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Unicode")
+                                    .font(strong_font(12.5))
+                                    .color(TEXT),
+                            );
+                        });
+                    });
+                    ui.add_space(14.0);
+                    let tile_width = (ui.available_width() - 16.0) / 3.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if compact_tile(ui, tile_width, 66.0, PanelIcon::Keyboard, "Phím tắt", true)
+                        {
+                            open_section = Some(SettingsSection::Hotkeys);
+                        }
+                        if compact_tile(ui, tile_width, 66.0, PanelIcon::Apps, "Ứng dụng", true)
+                        {
+                            open_section = Some(SettingsSection::Apps);
+                        }
+                        if compact_tile(
+                            ui,
+                            tile_width,
+                            66.0,
+                            PanelIcon::Sliders,
+                            "Gõ tiếng Việt",
+                            true,
+                        ) {
+                            open_section = Some(SettingsSection::Overview);
+                        }
+                    });
+                    ui.add_space(10.0);
+                    if compact_action_row(ui, PanelIcon::Shield, "Hệ thống & TSF") {
+                        open_section = Some(SettingsSection::System);
+                    }
+                    ui.add_space(3.0);
+                    if compact_action_row(ui, PanelIcon::Info, "Thông tin S-EV") {
+                        open_section = Some(SettingsSection::About);
+                    }
+                    ui.add_space(12.0);
+                    let button_width = (ui.available_width() - 16.0) / 3.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if compact_tile(ui, button_width, 48.0, PanelIcon::Sliders, "Cài đặt", true)
+                        {
+                            open_section = Some(SettingsSection::Overview);
+                        }
+                        if compact_tile(
+                            ui,
+                            button_width,
+                            48.0,
+                            PanelIcon::Shield,
+                            "Quản trị",
+                            controller.restart_elevated_available(),
+                        ) {
+                            restart = true;
+                        }
+                        if compact_tile(ui, button_width, 48.0, PanelIcon::Power, "Thoát", true) {
+                            exit = true;
+                        }
+                    });
+                });
+        }
+        if toggle_enabled {
+            self.toggle_enabled();
+        }
+        if let Some(backend) = set_backend {
+            let mut next = SettingsDraft::from_config(self.controller.config());
+            next.backend = backend;
+            let saved = self.commit(&next);
+            let config = saved.unwrap_or_else(|| self.controller.config().clone());
+            self.update_tooltip(&config);
+        }
+        if let Some(section) = open_section {
+            self.open_settings_at(&ctx, section);
+        }
+        if restart {
+            self.request_restart_elevated(&ctx);
+        }
+        if exit {
+            self.shutdown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -826,7 +1421,9 @@ impl TrayApp {
                         ui.add_space(24.0);
                         header_field(ui, "Bảng mã", |ui| fixed_field(ui, "Unicode", 86.0));
                         ui.add_space(24.0);
-                        header_field(ui, "Kiểu gõ", |ui| fixed_field(ui, "Telex", 58.0));
+                        header_field(ui, "Kiểu gõ", |ui| {
+                            fixed_field(ui, "Telex đơn giản", 104.0)
+                        });
                         ui.add_space(24.0);
                         header_field(ui, "Cơ chế", |ui| {
                             ui.horizontal(|ui| {
@@ -981,22 +1578,28 @@ impl TrayApp {
                                 section_heading(
                                     ui,
                                     SettingsSection::Hotkeys.label(),
-                                    "Một phím tắt toàn cục để bật hoặc tắt nhanh chế độ gõ tiếng Việt.",
+                                    "Phím tắt toàn cục để chuyển nhanh giữa gõ tiếng Việt và tiếng Anh.",
                                 );
-                                group_title(ui, "Phím chuyển Bật / Tắt");
-                                ui.add_space(4.0);
-                                muted_note(ui, "Để trống nếu không muốn dùng phím tắt toàn cục.");
-                                ui.add_space(8.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.toggle_hotkey)
-                                        .hint_text("Ví dụ: Ctrl+Shift+V")
-                                        .desired_width(360.0)
-                                        .margin(egui::Margin::symmetric(12, 9)),
-                                );
-                                ui.add_space(8.0);
+                                surface(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Phím chuyển E/V")
+                                            .font(strong_font(14.5))
+                                            .color(TEXT),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Phím tắt để chuyển qua lại giữa 2 chế độ gõ tiếng Anh và gõ tiếng Việt.",
+                                        )
+                                        .size(12.5)
+                                        .color(MUTED),
+                                    );
+                                    ui.add_space(12.0);
+                                    hotkey_editor(ui, &mut draft.toggle_hotkey);
+                                });
+                                ui.add_space(10.0);
                                 muted_note(
                                     ui,
-                                    "Ví dụ: Ctrl+Shift+V, Alt+F8 hoặc F8. Phím tắt được áp dụng sau khi bấm Lưu cài đặt.",
+                                    "Chữ hoặc số cần ít nhất một phím Ctrl/Shift/Alt/Win; F1–F24 dùng một mình được. Để trống nếu không muốn dùng phím tắt. Bấm Lưu cài đặt để áp dụng.",
                                 );
                                 ui.add_space(22.0);
                                 let registered = hotkeys
@@ -1200,8 +1803,24 @@ impl TrayApp {
                                 section_heading(
                                     ui,
                                     SettingsSection::System.label(),
-                                    "Đăng ký TSF, quyền Administrator và tệp cấu hình portable.",
+                                    "Khởi động cùng Windows, đăng ký TSF, quyền Administrator và tệp cấu hình portable.",
                                 );
+                                group_title(ui, "Khởi động");
+                                ui.add_space(6.0);
+                                surface(ui, |ui| {
+                                    toggle_row(
+                                        ui,
+                                        "Khởi động cùng Windows",
+                                        "Chạy ẩn trong tray khi đăng nhập Windows, không mở bảng cài đặt.",
+                                        &mut draft.start_with_windows,
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                muted_note(
+                                    ui,
+                                    "S-EV ghi mục S-EV vào HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run với tham số --silent. Bấm Lưu cài đặt để áp dụng.",
+                                );
+                                ui.add_space(22.0);
                                 group_title(ui, "Text Services Framework (TSF)");
                                 ui.add_space(4.0);
                                 let (state_text, state_color) =
@@ -1309,7 +1928,7 @@ impl TrayApp {
                                 group_title(ui, "Điểm chính");
                                 ui.add_space(6.0);
                                 for line in [
-                                    "Telex linh hoạt: phím dấu và phím mũ/móc gõ trước hoặc sau phụ âm cuối.",
+                                    "Telex đơn giản: w đứng riêng giữ nguyên w; aw/ow/uw tạo ă/ơ/ư. Phím dấu và phím mũ/móc gõ trước hoặc sau phụ âm cuối.",
                                     "Đặt dấu kiểu cũ: hòa, thúy, khỏe; âm tiết đóng đặt dấu ở nguyên âm cuối: đoạn, toán.",
                                     "Hai cơ chế Hook và TSF, chỉ một cơ chế chạy tại một thời điểm.",
                                     "Loại trừ theo ứng dụng .exe, nhập và ghi danh sách tương thích setting.tree của EVKey.",
@@ -1350,7 +1969,38 @@ impl eframe::App for TrayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.foreground.observe(foreground_app_name().as_deref());
         self.handle_tray_events(ctx);
+        if self
+            .pending_tray_toggle
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(350))
+        {
+            self.pending_tray_toggle = None;
+            self.toggle_enabled();
+        }
         self.handle_hotkey_events();
+        if self.focus_delay > 0 {
+            self.focus_delay -= 1;
+        } else if self.window_visible && self.focus_attempts > 0 {
+            activate_own_window();
+            self.focus_attempts -= 1;
+        }
+        if self.compact_panel && self.window_visible {
+            let focused = ctx.input(|input| input.focused);
+            let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            let mut hide = escape;
+            if focused {
+                self.compact_had_focus = true;
+                self.compact_unfocused_ticks = 0;
+                self.focus_attempts = 0;
+            } else if self.compact_had_focus && self.focus_attempts == 0 {
+                self.compact_unfocused_ticks = self.compact_unfocused_ticks.saturating_add(1);
+                if self.compact_unfocused_ticks >= 3 {
+                    hide = true;
+                }
+            }
+            if hide {
+                self.hide_window(ctx);
+            }
+        }
         if let Some(notice) = self.backend.take_notice() {
             self.status = Some(notice);
             let config = self.controller.config().clone();
@@ -1358,19 +2008,22 @@ impl eframe::App for TrayApp {
         }
         if ctx.input(|input| input.viewport().close_requested()) && !self.shutdown {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_visible = false;
+            self.hide_window(ctx);
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.window_visible && !self.shutdown {
-            let actual = ui
-                .ctx()
-                .input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
-            self.ensure_window_size(ui.ctx(), actual);
-            self.draw_settings(ui);
+            if self.compact_panel {
+                self.draw_compact_panel(ui);
+            } else {
+                let actual = ui
+                    .ctx()
+                    .input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
+                self.ensure_window_size(ui.ctx(), actual);
+                self.draw_settings(ui);
+            }
         } else if self.hide_frames > 0 {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1405,8 +2058,14 @@ pub fn run() -> Result<(), String> {
         tsf_admin,
         tsf_state,
         tray: None,
-        menu_ids: MenuIds::default(),
         window_visible: false,
+        compact_panel: false,
+        compact_had_focus: false,
+        compact_unfocused_ticks: 0,
+        focus_attempts: 0,
+        focus_delay: 0,
+        pending_tray_toggle: None,
+        suppress_tray_click_until: None,
         shutdown: false,
         window_sized: false,
         hide_frames: 3,
@@ -1422,6 +2081,11 @@ pub fn run() -> Result<(), String> {
         Ok(None) => {}
         Err(err) => app.error = Some(err),
     }
+    if let Err(err) = crate::startup::apply(initial.start_with_windows, &app.exe) {
+        if app.error.is_none() {
+            app.error = Some(err);
+        }
+    }
     if let Some(notice) = app.backend.take_notice() {
         app.status = Some(notice);
     }
@@ -1430,6 +2094,11 @@ pub fn run() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("S-EV Bộ gõ Tiếng Việt")
             .with_inner_size([920.0, 700.0])
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: TRAY_ICON_V.to_vec(),
+                width: TRAY_ICON_SIZE,
+                height: TRAY_ICON_SIZE,
+            }))
             .with_resizable(false)
             .with_visible(false),
         persist_window: false,
@@ -1442,12 +2111,13 @@ pub fn run() -> Result<(), String> {
         Box::new(move |creation| {
             setup_fonts(&creation.egui_ctx);
             setup_style(&creation.egui_ctx);
-            let (tray, ids) =
-                create_tray().map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+            let enabled = app.controller.config().enabled;
+            let tray = create_tray(enabled).map_err(
+                |err| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(err))
-                })?;
+                },
+            )?;
             app.tray = Some(tray);
-            app.menu_ids = ids;
             let config = app.controller.config().clone();
             app.update_tooltip(&config);
             Ok(Box::new(app))

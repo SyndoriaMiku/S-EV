@@ -2021,6 +2021,7 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                start_with_windows: false,
             },
         )
         .unwrap();
@@ -2328,6 +2329,7 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                start_with_windows: false,
             },
         )
         .unwrap();

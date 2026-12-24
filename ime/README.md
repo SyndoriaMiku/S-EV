@@ -1,6 +1,6 @@
 # S-EV
 
-S-EV is a Vietnamese Telex input method for Windows 10/11 x64. It has two
+S-EV is a Vietnamese simple Telex input method for Windows 10/11 x64. It has two
 backends, **Hook** and **TSF**; choose one in the tray settings. Configuration
 is portable (`sev.json` beside `sev-tray.exe`), except that TSF registration
 lives in the machine-wide registry.
@@ -36,13 +36,19 @@ cargo build --workspace --release --target x86_64-pc-windows-msvc
    are needed.
 2. Run `sev-tray.exe` normally. On first run the defaults are: Vietnamese
    input enabled, backend `hook`, no excluded apps, no toggle hotkey.
-3. Open settings by left-clicking the tray icon or choosing **Open settings**
-   in its menu. Use **Save settings** to write `sev.json`.
-4. Type Telex in the target app. Examples: `tieengs` -> `tiếng`,
-   `thuowngf` -> `thường`, `hoaf` -> `hòa`. Tone placement is the old style
-   (`hòa`, `thúy`, `khỏe`). Backspace removes one logical character.
-5. Closing the settings window hides it to the tray; use **Exit** in the tray
-   menu to quit. Only one tray instance runs per Windows session.
+3. Left-click the tray icon once to toggle English/Vietnamese: the tray icon
+   shows **E** (English, blue) or **V** (Vietnamese, orange). Double-click the
+   tray icon to open the settings window. Right-click opens the compact summary
+   panel (V/E, Hook/TSF, shortcuts to sections, Cài đặt, Quản trị, Thoát).
+   Use **Lưu cài đặt** to write `sev.json`.
+4. Type simple Telex (`Telex đơn giản`) in the target app. Examples:
+   `tieengs` -> `tiếng`, `thuowngf` -> `thường`, `hoaf` -> `hòa`. A standalone
+   `w` stays `w` (it does not turn into `ư`); `aw`/`ow`/`uw` still form
+   `ă`/`ơ`/`ư`. Tone placement is the old style (`hòa`, `thúy`, `khỏe`).
+   Backspace removes one logical character.
+5. Closing the settings window hides it to the tray; use **Thoát** in the
+   compact panel (right-click tray icon) to quit. Only one tray instance runs
+   per Windows session.
 
 Hook only processes keys when the foreground app's keyboard layout primary
 language is English or Vietnamese. Other layouts pass keys through unchanged
@@ -65,7 +71,7 @@ keyboard entry under **English (United States)**, so you do not need to add
    into it. The folder must remain writable by the user who runs the tray,
    because the tray saves `sev.json` there. Do not move or delete the DLL while
    it is registered.
-2. Register the TSF DLL with the **Register TSF (Administrator)** button in
+2. Register the TSF DLL with the **Đăng ký TSF (Quản trị)** button in
    tray settings and approve the UAC prompt. The tray launches an elevated
    helper that loads `sev_tsf.dll` from its own folder and calls its
    `DllRegisterServer` entry point. (Alternatively, from an **elevated** prompt
@@ -80,8 +86,8 @@ keyboard entry under **English (United States)**, so you do not need to add
    add/enable it once. When you select TSF as the backend and S-EV is not yet
    enabled, the tray shows a notice and tries to open Windows keyboard settings
    (`ms-settings:keyboard`).
-4. In the tray settings choose backend **TSF**, keep **Enable Vietnamese
-   input** checked, and click **Save settings**. The tray stops the Hook
+4. In the tray settings choose backend **TSF**, keep **Bật gõ tiếng Việt**
+   checked, and click **Lưu cài đặt**. The tray stops the Hook
    backend first; only one backend is active at a time. TSF processes reload
    `sev.json` as it changes, so switching backends or editing exclusions takes
    effect without restarting apps.
@@ -131,15 +137,18 @@ The settings window uses a dark EVKey-inspired layout: a top strip with
 **Gõ tiếng Việt**, **Phím tắt**, **Ứng dụng**, **Hệ thống**, and **Thông tin**,
 and a fixed **Lưu cài đặt** button in the bottom bar.
 
-- **Gõ tiếng Việt** - master on/off switch (also toggled by the tray menu and
-  the optional hotkey), current active backend/hotkey, and a short description
-  of the selected backend.
-- **Phím tắt** - optional global toggle hotkey; leave empty for off. Examples:
-  `Ctrl+Shift+V`, `Alt+F8`, or `F8`. Modifiers are `Ctrl`, `Alt`, `Shift`, `Win`;
-  the key must be a letter, digit, or `F1`-`F24`. Letters and digits need a
-  modifier; function keys may be used alone. Unsupported keys and duplicate
-  modifiers are rejected. A hotkey already owned by another program is reported
-  and the previous registration is restored when possible.
+- **Gõ tiếng Việt** - master on/off switch (also toggled by a single-click on
+  the tray icon, the compact panel's V/E control, and the optional hotkey),
+  current active backend/hotkey, and a short description of the selected
+  backend. The tray icon shows **V** or **E** for that state.
+- **Phím tắt** - E/V toggle hotkey shown as EVKey-style checkboxes for `Ctrl`,
+  `Shift`, `Alt`, `Win` plus a key box (for example `Alt` + `Z`). Leave the key
+  empty to disable. The key must be a letter, digit, or `F1`-`F24`; letters and
+  digits need a modifier, while function keys may be used alone. Unsupported
+  keys and duplicate modifiers are rejected. A hotkey already owned by another
+  program is reported and the previous registration is restored when possible.
+  EVKey's separate "restore word" and "switch mechanism" hotkeys are not
+  implemented; S-EV has this one hotkey.
 - **Ứng dụng** - executable basenames (for example `code.exe`), matched
   case-insensitively against the foreground app's `.exe` name. Excluded apps
   receive all keys unchanged. **Thêm app hiện tại** captures the last active
@@ -152,17 +161,18 @@ and a fixed **Lưu cài đặt** button in the bottom bar.
   entries. The EVKey write updates/creates `vn=2` entries, keeps other EVKey
   settings, and saves `setting.tree.bak` first.
 - **Lưu cài đặt** - validates input, writes `sev.json`, and applies changes.
-  The tray-menu **Toggle Vietnamese input** action and the global hotkey only
+  The tray single-click toggle, compact panel V/E button, and global hotkey only
   toggle the saved `enabled` flag; they do not save unsaved backend, exclusion,
   or hotkey edits in the settings window.
-- **Open Windows keyboard settings** - opens `ms-settings:keyboard` from the
-  settings window at any time. When TSF is selected but S-EV is not enabled,
-  that notice is also shown in the tray tooltip (even if the window is hidden).
-- **Register TSF (Administrator) / Unregister TSF (Administrator)** - runs an
-  explicit elevated helper on `sev-tray.exe` that loads `sev_tsf.dll` from the
-  same folder and calls its COM registration entry points; Windows shows a UAC
-  prompt. The buttons show the current TSF registration/enablement state. The
-  `sev.json` file still stays beside the tray executable.
+- **Hệ thống** - **Khởi động cùng Windows** writes or removes the current-user
+  `Run` entry (`S-EV` = `"C:\path\sev-tray.exe" --silent`) so Windows login
+  starts S-EV hidden in the tray without opening the settings window. The same
+  screen contains TSF registration (**Đăng ký TSF (Quản trị)** /
+  **Gỡ đăng ký TSF (Quản trị)**), **Mở cài đặt bàn phím Windows**, Hook's
+  **Khởi động lại bằng quyền Administrator**, and the portable `sev.json` path.
+  The TSF helper loads `sev_tsf.dll` from the same folder and calls its COM
+  registration entry points; Windows shows a UAC prompt. The `sev.json` file
+  still stays beside the tray executable.
 
 Config example:
 
@@ -171,7 +181,8 @@ Config example:
   "enabled": true,
   "backend": "hook",
   "excluded_apps": ["code.exe", "devenv.exe"],
-  "toggle_hotkey": null
+  "toggle_hotkey": null,
+  "start_with_windows": false
 }
 ```
 
@@ -206,8 +217,13 @@ and refuses to save until you fix or delete the corrupt file.
   keys and closed-syllable tone placement are covered by automated tests, and
   **TSF** was verified in a real Win32 edit control (`ddoanj` → `đoạn`,
   `sess` → `ses`, `session` → `sesion`, `hoaf` → `hòa`, `tieengs` → `tiếng`,
-  `thuowngf` → `thường`, `toans` → `toán`). The remaining manual matrix
-  (Word, browser and search suggestions, VS Code IntelliSense, Windows Terminal,
-  Notepad TSF typing, excluded apps, repeated Backspace, and final TSF
-  register/unregister cleanup) is still **not fully verified**; see
+  `thuowngf` → `thường`, `toans` → `toán`). The engine now follows **simple
+  Telex** (standalone `w` stays `w`; `aw`/`ow`/`uw` still shape vowels). Tray
+  E/V icon state, single-click toggle, double-click settings, right-click
+  compact panel, the hotkey checkbox/key UI, and auto-start Run-key
+  registration were exercised locally. The remaining manual matrix (Word,
+  browser and search suggestions, VS Code IntelliSense, Windows Terminal,
+  Notepad TSF typing, excluded apps, repeated Backspace, user-reported
+  Edge/Chrome Hook Backspace double-delete, and final TSF register/unregister
+  cleanup) is still **not fully verified**; see
   [`docs/limitations.md`](docs/limitations.md#remaining-manual-verification).

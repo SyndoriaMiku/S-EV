@@ -42,6 +42,19 @@ Verification already performed:
   S-EV, and merge current exclusions into EVKey's `special_cases` with a
   `setting.tree.bak` backup. The parser was checked against the 99 apps in
   `original/setting.tree` and a merge result contains the new entries.
+- Live follow-up switched the engine to simple Telex: standalone `w` stays `w`
+  (`w`, `tw`, `new` unchanged) while `aw`/`ow`/`uw` still produce `ă`/`ơ`/`ư`.
+  Hook was checked in Chrome textarea, contenteditable and address-bar fields:
+  `tieengs` → `tiếng`, Backspace → `tiêng`; `ddoanj` → `đoạn`, Backspace →
+  `đoan`; Chrome also handled the `aaa`/`tiếng`/`thuowngf` replacements.
+  The reported Edge/Chrome Backspace double-delete has not reproduced yet.
+- Live UI checks: tray icon assets render E (blue) / V (orange) and update with
+  the saved enabled state; single left click toggles E/V; double click opens
+  the full settings window; right click opens the focused compact panel and a
+  second right click hides it; the hotkey card checkboxes/key box and the
+  System auto-start toggle were exercised. Auto-start writes
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\S-EV` with
+  `"sev-tray.exe" --silent` and removes it when disabled.
 
 ## Hook backend (`backend: "hook"`)
 

@@ -5,6 +5,7 @@ mod backend;
 mod evkey;
 mod settings;
 mod single_instance;
+mod startup;
 mod tsf_admin;
 
 fn main() {
