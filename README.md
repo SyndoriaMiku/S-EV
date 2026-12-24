@@ -33,8 +33,9 @@ configuration stored in `sev.json` beside `sev-tray.exe`.
   **Phím tắt**, **Ứng dụng**, **Hệ thống**, **Thông tin**, and **Lưu cài đặt**.
 - **Per-application exclusions**: excluded `.exe` apps receive all keys
   unchanged. Add apps by typing an executable name, by pressing and dragging
-  **Kéo chọn cửa sổ** onto a window, or by a one-time import from a
-  `setting.tree` exclusion file.
+  **Kéo chọn cửa sổ** onto a window (the hovered window gets a purple border and
+  its process name fills the text box for confirmation with **Thêm**), or by a
+  one-time import from a `setting.tree` exclusion file.
 - **Toggle hotkey**: choose `Ctrl` / `Shift` / `Alt` / `Win` with a letter,
   digit, or function key. A hotkey already used by another program is rejected
   and the previous registration is restored when possible.

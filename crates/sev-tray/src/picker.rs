@@ -1,19 +1,31 @@
 //! One-shot window picker: drag from the button to a window and release to resolve its process name.
+//! The hovered window is framed with a purple border while the picker is armed.
 
-use std::sync::Mutex;
+use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, Once};
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, GetWindowThreadProcessId, HC_ACTION, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostQuitMessage, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP, WM_RBUTTONDOWN,
+    CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    HC_ACTION, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::PWSTR;
+use windows::core::{PWSTR, w};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PickerOutcome {
@@ -22,7 +34,32 @@ pub enum PickerOutcome {
     Failed(String),
 }
 
+const HIGHLIGHT_COLOR: COLORREF = COLORREF(0x00FF5A9A);
+const HIGHLIGHT_THICKNESS: i32 = 3;
+
 static RESULT: Mutex<Option<Sender<PickerOutcome>>> = Mutex::new(None);
+static HIGHLIGHT_CLASS: Once = Once::new();
+static HIGHLIGHT: Mutex<HighlightState> = Mutex::new(HighlightState {
+    hwnd: 0,
+    target: 0,
+    rect: (0, 0, 0, 0),
+});
+
+struct HighlightState {
+    hwnd: isize,
+    target: isize,
+    rect: (i32, i32, i32, i32),
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: forwarding the window message to the default window procedure.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
 
 fn process_name(hwnd: HWND) -> Option<(u32, String)> {
     let mut pid = 0u32;
@@ -52,7 +89,154 @@ fn process_name(hwnd: HWND) -> Option<(u32, String)> {
     (!base.is_empty()).then_some((pid, base))
 }
 
+unsafe fn ensure_highlight_window() -> Option<HWND> {
+    if let Ok(state) = HIGHLIGHT.lock() {
+        if state.hwnd != 0 {
+            return Some(HWND(state.hwnd as *mut c_void));
+        }
+    }
+    // SAFETY: registering a small overlay window class once for the picker border.
+    unsafe {
+        HIGHLIGHT_CLASS.call_once(|| {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: HINSTANCE(module.0),
+                hbrBackground: CreateSolidBrush(HIGHLIGHT_COLOR),
+                lpszClassName: w!("SevPickerHighlight"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+        });
+        let module = GetModuleHandleW(None).ok()?;
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            w!("SevPickerHighlight"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        )
+        .ok()?;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        if let Ok(mut state) = HIGHLIGHT.lock() {
+            state.hwnd = hwnd.0 as isize;
+        }
+        Some(hwnd)
+    }
+}
+
+unsafe fn clear_highlight() {
+    if let Ok(mut state) = HIGHLIGHT.lock() {
+        if state.hwnd != 0 {
+            // SAFETY: hwnd is the overlay window created on this thread.
+            unsafe {
+                let _ = ShowWindow(HWND(state.hwnd as *mut c_void), SW_HIDE);
+            }
+        }
+        state.target = 0;
+        state.rect = (0, 0, 0, 0);
+    }
+}
+
+unsafe fn update_highlight(point: POINT) {
+    // SAFETY: point is a screen coordinate from the mouse hook.
+    let target = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) };
+    // SAFETY: target may be null; GetAncestor handles null by returning null.
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    if root.0.is_null() {
+        unsafe { clear_highlight() };
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: pid is valid for writes.
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        unsafe { clear_highlight() };
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: rect is valid for writes.
+    if unsafe { GetWindowRect(root, &mut rect) }.is_err()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        unsafe { clear_highlight() };
+        return;
+    }
+    let geometry = (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+    let target_key = root.0 as isize;
+    if let Ok(state) = HIGHLIGHT.lock() {
+        if state.target == target_key && state.rect == geometry && state.hwnd != 0 {
+            return;
+        }
+    }
+    let Some(hwnd) = (unsafe { ensure_highlight_window() }) else {
+        return;
+    };
+    let (left, top, width, height) = geometry;
+    // SAFETY: region handles are created and the final region is owned by the window after SetWindowRgn.
+    unsafe {
+        let outer = CreateRectRgn(0, 0, width, height);
+        let inner = CreateRectRgn(
+            HIGHLIGHT_THICKNESS,
+            HIGHLIGHT_THICKNESS,
+            (width - HIGHLIGHT_THICKNESS).max(0),
+            (height - HIGHLIGHT_THICKNESS).max(0),
+        );
+        let _ = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
+        let _ = DeleteObject(HGDIOBJ(inner.0));
+        let _ = SetWindowRgn(hwnd, Some(outer), true);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    if let Ok(mut state) = HIGHLIGHT.lock() {
+        state.target = target_key;
+        state.rect = geometry;
+    }
+}
+
+unsafe fn destroy_highlight() {
+    let hwnd = if let Ok(mut state) = HIGHLIGHT.lock() {
+        let hwnd = state.hwnd;
+        state.hwnd = 0;
+        state.target = 0;
+        state.rect = (0, 0, 0, 0);
+        hwnd
+    } else {
+        0
+    };
+    if hwnd != 0 {
+        // SAFETY: hwnd is the overlay window created on this thread.
+        let _ = unsafe { DestroyWindow(HWND(hwnd as *mut c_void)) };
+    }
+}
+
 fn finish(outcome: PickerOutcome) -> LRESULT {
+    // SAFETY: clearing/hiding the overlay window from the picker thread.
+    unsafe { clear_highlight() };
     if let Ok(mut slot) = RESULT.lock() {
         if let Some(sender) = slot.take() {
             let _ = sender.send(outcome);
@@ -69,6 +253,13 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     let message = wparam.0 as u32;
+    if message == WM_MOUSEMOVE {
+        // SAFETY: HC_ACTION mouse hook lparam points to MSLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        unsafe { update_highlight(info.pt) };
+        // SAFETY: forwarding the callback arguments unchanged.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     if message == WM_LBUTTONUP {
         // SAFETY: HC_ACTION mouse hook lparam points to MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
@@ -82,7 +273,9 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
         let root = unsafe { GetAncestor(target, GA_ROOT) };
         match process_name(root) {
             // Releasing on S-EV itself keeps the picker armed for the next click.
-            Some((pid, _)) if pid == unsafe { GetCurrentProcessId() } => {}
+            Some((pid, _)) if pid == unsafe { GetCurrentProcessId() } => {
+                unsafe { clear_highlight() };
+            }
             Some((_, name)) => return finish(PickerOutcome::Picked(name)),
             None => {
                 return finish(PickerOutcome::Failed(
@@ -127,9 +320,15 @@ pub fn start() -> Receiver<PickerOutcome> {
             if result.0 <= 0 {
                 break;
             }
+            // SAFETY: dispatching messages keeps the low-level hook callback pumping.
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
         // SAFETY: hook came from SetWindowsHookExW on this thread.
         let _ = unsafe { UnhookWindowsHookEx(hook) };
+        unsafe { destroy_highlight() };
         // Ensure no waiters hang if the thread exits unexpectedly.
         if let Ok(mut slot) = RESULT.lock() {
             if let Some(sender) = slot.take() {
