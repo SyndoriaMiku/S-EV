@@ -872,7 +872,7 @@ struct TrayApp {
     compact_unfocused_ticks: u8,
     focus_attempts: u8,
     focus_delay: u8,
-    pending_tray_toggle: Option<std::time::Instant>,
+    last_tray_toggle: Option<std::time::Instant>,
     suppress_tray_click_until: Option<std::time::Instant>,
     shutdown: bool,
     window_sized: bool,
@@ -1138,13 +1138,16 @@ impl TrayApp {
                     {
                         continue;
                     }
-                    single_click = true;
+                    if !double_click {
+                        single_click = true;
+                    }
                 }
                 TrayIconEvent::DoubleClick {
                     button: tray_icon::MouseButton::Left,
                     ..
                 } => {
                     double_click = true;
+                    single_click = false;
                 }
                 TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Right,
@@ -1157,11 +1160,18 @@ impl TrayApp {
             }
         }
         if double_click {
-            self.pending_tray_toggle = None;
+            if self
+                .last_tray_toggle
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(800))
+            {
+                self.toggle_enabled();
+            }
+            self.last_tray_toggle = None;
             self.suppress_tray_click_until = Some(now + Duration::from_millis(450));
             open_settings = true;
         } else if single_click {
-            self.pending_tray_toggle = Some(now);
+            self.toggle_enabled();
+            self.last_tray_toggle = Some(now);
         }
         if open_settings {
             self.show_settings(ctx);
@@ -1969,13 +1979,6 @@ impl eframe::App for TrayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.foreground.observe(foreground_app_name().as_deref());
         self.handle_tray_events(ctx);
-        if self
-            .pending_tray_toggle
-            .is_some_and(|since| since.elapsed() >= Duration::from_millis(350))
-        {
-            self.pending_tray_toggle = None;
-            self.toggle_enabled();
-        }
         self.handle_hotkey_events();
         if self.focus_delay > 0 {
             self.focus_delay -= 1;
@@ -2010,7 +2013,7 @@ impl eframe::App for TrayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(Duration::from_millis(30));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2064,7 +2067,7 @@ pub fn run() -> Result<(), String> {
         compact_unfocused_ticks: 0,
         focus_attempts: 0,
         focus_delay: 0,
-        pending_tray_toggle: None,
+        last_tray_toggle: None,
         suppress_tray_click_until: None,
         shutdown: false,
         window_sized: false,
