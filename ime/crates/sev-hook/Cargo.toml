@@ -1,0 +1,10 @@
+[package]
+name = "sev-hook"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sev-config = { path = "../sev-config" }
+sev-core = { path = "../sev-core" }
+windows.workspace = true

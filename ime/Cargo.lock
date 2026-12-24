@@ -88,6 +88,15 @@ name = "sev-core"
 version = "0.1.0"
 
 [[package]]
+name = "sev-hook"
+version = "0.1.0"
+dependencies = [
+ "sev-config",
+ "sev-core",
+ "windows",
+]
+
+[[package]]
 name = "sev-tsf"
 version = "0.1.0"
 dependencies = [
