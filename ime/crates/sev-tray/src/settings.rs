@@ -170,6 +170,12 @@ impl<A: HotkeyApi> HotkeyController<A> {
         self.current.as_ref()
     }
 
+    pub fn pause(&mut self) {
+        if self.current.take().is_some() {
+            self.api.unregister();
+        }
+    }
+
     pub fn apply(&mut self, input: Option<&str>) -> Result<(), HotkeyError> {
         let trimmed = input.map(str::trim).filter(|text| !text.is_empty());
         let desired = match trimmed {
@@ -446,9 +452,52 @@ impl SettingsDraft {
     pub fn toggle_enabled(&mut self) {
         self.enabled = !self.enabled;
     }
+}
 
-    pub fn restart_elevated_available(&self) -> bool {
-        self.backend == Backend::Hook
+/// History of the most recent non-tray foreground app observed while settings was open or hidden.
+#[derive(Debug, Clone, Default)]
+pub struct ForegroundTracker {
+    last: Option<String>,
+}
+
+impl ForegroundTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(&mut self, app: Option<&str>) {
+        let Some(name) = app.map(str::trim).filter(|name| !name.is_empty()) else {
+            return;
+        };
+        if name.eq_ignore_ascii_case(sev_hook::TRAY_EXE_NAME) {
+            return;
+        }
+        self.last = Some(name.to_ascii_lowercase());
+    }
+
+    pub fn last_app(&self) -> Option<&str> {
+        self.last.as_deref()
+    }
+}
+
+/// Tray tooltip text; includes a short error indicator when an apply failed while hidden.
+pub fn tray_tooltip(config: &Config, error: Option<&str>) -> String {
+    let backend = match config.backend {
+        Backend::Hook => "Hook",
+        Backend::Tsf => "TSF",
+    };
+    let state = if config.enabled { "on" } else { "off" };
+    let base = format!("S-EV IME ({backend}, {state})");
+    match error.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(error) => {
+            let combined = format!("{base} - {error}");
+            if combined.chars().count() <= 127 {
+                combined
+            } else {
+                combined.chars().take(127).collect()
+            }
+        }
+        None => base,
     }
 }
 
@@ -485,6 +534,12 @@ impl SettingsController {
         self.diagnostic.as_deref()
     }
 
+    /// Elevated restart is available only when the saved backend is Hook, never from an
+    /// unsaved backend selection in the settings draft.
+    pub fn restart_elevated_available(&self) -> bool {
+        self.config.backend == Backend::Hook
+    }
+
     pub fn commit<F>(
         &mut self,
         draft: &SettingsDraft,
@@ -501,13 +556,19 @@ impl SettingsController {
                 Ok(candidate)
             }
             Err(message) => {
-                let rollback = sev_config::save(&self.path, &self.config)
-                    .map_err(SettingsError::Save)
-                    .and_then(|()| apply(&self.config).map_err(SettingsError::Apply));
-                match rollback {
-                    Ok(()) => Err(SettingsError::Apply(message)),
-                    Err(error) => Err(SettingsError::Apply(format!(
-                        "{message}; restoring previous config failed: {error}"
+                let save_result =
+                    sev_config::save(&self.path, &self.config).map_err(SettingsError::Save);
+                let apply_result = apply(&self.config).map_err(SettingsError::Apply);
+                match (save_result, apply_result) {
+                    (Ok(()), Ok(())) => Err(SettingsError::Apply(message)),
+                    (Err(save), Ok(())) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous config failed: {save}"
+                    ))),
+                    (Ok(()), Err(apply)) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous backend failed: {apply}"
+                    ))),
+                    (Err(save), Err(apply)) => Err(SettingsError::Apply(format!(
+                        "{message}; restoring previous config failed: {save}; restoring previous backend failed: {apply}"
                     ))),
                 }
             }
@@ -584,8 +645,9 @@ mod tests {
     use sev_config::{Backend, Config};
 
     use super::{
-        Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
-        SettingsController, SettingsDraft, SettingsError, parse_hotkey, resolve_config_path,
+        ForegroundTracker, Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL,
+        MOD_SHIFT, MOD_WIN, SettingsController, SettingsDraft, SettingsError, parse_hotkey,
+        resolve_config_path, tray_tooltip,
     };
     use crate::backend::{BackendManager, BackendOps};
 
@@ -744,6 +806,76 @@ mod tests {
             parse_hotkey("7"),
             Err(HotkeyError::MissingModifier(_))
         ));
+    }
+
+    #[test]
+    fn pause_unregisters_hotkey_and_restore_registers_it_again() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        controller.pause();
+        assert_eq!(controller.current(), None);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["register:Ctrl+Shift+V", "unregister"]
+        );
+        controller.pause();
+        assert_eq!(calls.borrow().len(), 2, "second pause is a no-op");
+        controller.apply(Some("Ctrl+Shift+V")).unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "register:Ctrl+Shift+V",
+                "unregister",
+                "register:Ctrl+Shift+V"
+            ]
+        );
+        assert_eq!(controller.current().unwrap().label, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn pause_without_a_hotkey_does_not_unregister() {
+        let api = RecordingHotkeyApi::default();
+        let calls = Rc::clone(&api.calls);
+        let mut controller = HotkeyController::new(api);
+        controller.pause();
+        assert!(calls.borrow().is_empty());
+        assert_eq!(controller.current(), None);
+    }
+
+    #[test]
+    fn foreground_tracker_ignores_own_tray_window_and_keeps_previous_app() {
+        let mut tracker = ForegroundTracker::new();
+        assert_eq!(tracker.last_app(), None);
+        tracker.observe(Some("Notepad.EXE"));
+        assert_eq!(tracker.last_app(), Some("notepad.exe"));
+        tracker.observe(Some("sev-tray.exe"));
+        assert_eq!(tracker.last_app(), Some("notepad.exe"));
+        tracker.observe(Some("SEV-TRAY.EXE"));
+        assert_eq!(tracker.last_app(), Some("notepad.exe"));
+        tracker.observe(None);
+        tracker.observe(Some("   "));
+        assert_eq!(tracker.last_app(), Some("notepad.exe"));
+        tracker.observe(Some("Code.EXE"));
+        assert_eq!(tracker.last_app(), Some("code.exe"));
+    }
+
+    #[test]
+    fn tray_tooltip_surfaces_apply_errors_and_truncates() {
+        let config = Config {
+            enabled: true,
+            backend: Backend::Hook,
+            ..Default::default()
+        };
+        assert_eq!(tray_tooltip(&config, None), "S-EV IME (Hook, on)");
+        assert_eq!(tray_tooltip(&config, Some("   ")), "S-EV IME (Hook, on)");
+        let message = "hotkey is already registered by another application";
+        let text = tray_tooltip(&config, Some(message));
+        assert!(text.starts_with("S-EV IME (Hook, on) - "));
+        assert!(text.contains(message));
+        let clipped = tray_tooltip(&config, Some(&"x".repeat(300)));
+        assert!(clipped.chars().count() <= 127);
     }
 
     #[test]
@@ -961,6 +1093,36 @@ mod tests {
     }
 
     #[test]
+    fn rollback_applies_previous_config_even_when_saving_previous_fails() {
+        let dir = test_dir("rollback_save_fail");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        controller.commit(&draft, |_| Ok(())).unwrap();
+        draft.backend = Backend::Tsf;
+        let mut configs = Vec::new();
+        let error = controller
+            .commit(&draft, |config| {
+                configs.push(config.backend);
+                if configs.len() == 1 {
+                    // Corrupt the active config so the rollback save refuses to overwrite it.
+                    fs::write(&path, b"{ corrupt").unwrap();
+                    Err("new config rejected".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(configs, [Backend::Tsf, Backend::Hook]);
+        assert!(error.to_string().contains("new config rejected"));
+        assert!(
+            error
+                .to_string()
+                .contains("restoring previous config failed")
+        );
+        assert_eq!(controller.config().backend, Backend::Hook);
+    }
+
+    #[test]
     fn invalid_hotkey_is_rejected_before_save() {
         let dir = test_dir("invalid_hotkey_no_save");
         let path = dir.join("sev.json");
@@ -1080,12 +1242,23 @@ mod tests {
     }
 
     #[test]
-    fn restart_elevated_option_is_only_available_for_hook() {
-        let mut draft = SettingsDraft::from_config(&Config::default());
-        assert_eq!(draft.backend, Backend::Hook);
-        assert!(draft.restart_elevated_available());
+    fn restart_elevated_available_uses_saved_backend_not_draft() {
+        let dir = test_dir("restart_available");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path);
+        assert!(controller.restart_elevated_available());
         draft.backend = Backend::Tsf;
-        assert!(!draft.restart_elevated_available());
+        assert!(
+            controller.restart_elevated_available(),
+            "unsaved draft must not gate restart"
+        );
+        controller.commit(&draft, |_| Ok(())).unwrap();
+        assert!(!controller.restart_elevated_available());
+        draft.backend = Backend::Hook;
+        assert!(
+            !controller.restart_elevated_available(),
+            "unsaved draft must not enable restart"
+        );
     }
 
     #[test]

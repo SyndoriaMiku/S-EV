@@ -46,6 +46,7 @@ pub trait BackendOps {
 pub struct BackendManager<O: BackendOps = SystemOps> {
     ops: O,
     active: Option<Backend>,
+    last_backend: Option<Backend>,
     notice: Option<String>,
 }
 
@@ -54,6 +55,7 @@ impl<O: BackendOps> BackendManager<O> {
         Self {
             ops,
             active: None,
+            last_backend: None,
             notice: None,
         }
     }
@@ -79,8 +81,13 @@ impl<O: BackendOps> BackendManager<O> {
             }
         }
         if !config.enabled {
+            self.last_backend = Some(config.backend);
             return Ok(());
         }
+        let explicit_tsf_switch = config.backend == Backend::Tsf
+            && self
+                .last_backend
+                .is_some_and(|previous| previous != Backend::Tsf);
         match config.backend {
             Backend::Hook => {
                 self.ops.start_hook(config)?;
@@ -94,17 +101,22 @@ impl<O: BackendOps> BackendManager<O> {
                     .map_err(|err| BackendError::TsfStart(err.to_string()))?;
                 self.active = Some(Backend::Tsf);
                 if !self.ops.tip_enabled() {
-                    self.notice = Some(match self.ops.open_keyboard_settings() {
-                        Ok(()) => TSF_NOT_ENABLED_ACTION.to_owned(),
-                        Err(error) => {
-                            format!(
-                                "{TSF_NOT_ENABLED_ACTION} (Could not open Windows keyboard settings: {error})"
-                            )
-                        }
+                    let opened = if explicit_tsf_switch {
+                        Some(self.ops.open_keyboard_settings())
+                    } else {
+                        None
+                    };
+                    self.notice = Some(match opened {
+                        Some(Ok(())) => TSF_NOT_ENABLED_ACTION.to_owned(),
+                        Some(Err(error)) => format!(
+                            "{TSF_NOT_ENABLED_ACTION} (Could not open Windows keyboard settings: {error})"
+                        ),
+                        None => TSF_NOT_ENABLED_ACTION.to_owned(),
                     });
                 }
             }
         }
+        self.last_backend = Some(config.backend);
         Ok(())
     }
 }
@@ -193,6 +205,7 @@ mod tests {
         events: Vec<&'static str>,
         active_hook: bool,
         active_tsf: bool,
+        tip_registered: bool,
         tip_enabled: bool,
         fail_stop_hook: bool,
         fail_stop_tsf: bool,
@@ -299,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn tsf_registration_state_does_not_imply_active_processing() {
+    fn tip_enabled_state_does_not_imply_active_processing() {
         let ops = FakeOps {
             tip_enabled: true,
             ..Default::default()
@@ -318,6 +331,29 @@ mod tests {
         assert_eq!(manager.active(), None);
         assert_eq!(manager.ops.events, ["start_hook", "stop_hook"]);
         assert!(!manager.ops.active_hook && !manager.ops.active_tsf);
+    }
+
+    #[test]
+    fn registered_but_disabled_tip_is_not_treated_as_enabled() {
+        let ops = FakeOps {
+            tip_registered: true,
+            tip_enabled: false,
+            ..Default::default()
+        };
+        let mut manager = BackendManager::new(ops);
+        manager.apply(&hook_config()).unwrap();
+        manager.apply(&tsf_config()).unwrap();
+        assert!(manager.ops.tip_registered);
+        assert_eq!(
+            manager.ops.events,
+            [
+                "start_hook",
+                "stop_hook",
+                "start_tsf",
+                "open_keyboard_settings"
+            ]
+        );
+        assert!(manager.take_notice().is_some());
     }
 
     #[test]
@@ -361,10 +397,43 @@ mod tests {
             ..Default::default()
         };
         let mut manager = BackendManager::new(ops);
+        manager.apply(&hook_config()).unwrap();
         manager.apply(&tsf_config()).unwrap();
         let notice = manager.take_notice().unwrap();
         assert!(notice.contains(TSF_NOT_ENABLED_ACTION));
         assert!(notice.contains("Could not open Windows keyboard settings"));
+    }
+
+    #[test]
+    fn switching_to_tsf_opens_keyboard_settings_only_once_per_backend_switch() {
+        let mut manager = BackendManager::new(FakeOps::default());
+        manager.apply(&tsf_config()).unwrap();
+        assert_eq!(
+            manager.ops.events,
+            ["start_tsf"],
+            "startup config is not an explicit backend switch"
+        );
+        assert!(manager.take_notice().is_some());
+        manager.apply(&hook_config()).unwrap();
+        manager.apply(&tsf_config()).unwrap();
+        manager.apply(&tsf_config()).unwrap();
+        assert_eq!(
+            manager.ops.events,
+            [
+                "start_tsf",
+                "stop_tsf",
+                "start_hook",
+                "stop_hook",
+                "start_tsf",
+                "open_keyboard_settings",
+                "stop_tsf",
+                "start_tsf"
+            ]
+        );
+        assert!(
+            manager.take_notice().is_some(),
+            "action notice remains while TSF/TIP is disabled"
+        );
     }
 
     #[test]

@@ -58,6 +58,11 @@ impl<B: InstanceBackend> SingleInstance<B> {
         Ok(())
     }
 
+    pub fn acquire_or_message(&mut self) -> Result<(), String> {
+        self.acquire()
+            .map_err(|error| format!("S-EV tray could not start: {error}"))
+    }
+
     pub fn release(&mut self) {
         if self.held {
             self.backend.release();
@@ -69,12 +74,17 @@ impl<B: InstanceBackend> SingleInstance<B> {
     where
         F: FnOnce(&Path) -> Result<(), ElevationError>,
     {
+        if !self.held {
+            return RestartOutcome::Failed {
+                message: "cannot restart elevated because this process does not own the single-instance guard"
+                    .to_owned(),
+            };
+        }
         if let Err(error) = sev_hook::elevation_request(exe) {
             return RestartOutcome::Failed {
                 message: error.to_string(),
             };
         }
-        let was_held = self.held;
         self.release();
         match launch(exe) {
             Ok(()) => RestartOutcome::Launched,
@@ -88,9 +98,6 @@ impl<B: InstanceBackend> SingleInstance<B> {
                         "{other}. S-EV is still running without Administrator privileges."
                     ),
                 };
-                if !was_held {
-                    return RestartOutcome::StayedAlive { message: base };
-                }
                 match self.acquire() {
                     Ok(()) => RestartOutcome::StayedAlive { message: base },
                     Err(_) => RestartOutcome::Failed {
@@ -251,6 +258,36 @@ mod tests {
             assert!(held.get());
         }
         assert!(!held.get());
+    }
+
+    #[test]
+    fn acquire_or_message_reports_second_instance_instead_of_silent_success() {
+        let (backend, _, fail, _) = FakeBackend::new();
+        fail.set(true);
+        let mut instance = SingleInstance::new(backend);
+        let error = instance.acquire_or_message().unwrap_err();
+        assert!(error.contains("another S-EV tray instance is already running"));
+        assert!(!instance.is_held());
+    }
+
+    #[test]
+    fn restart_is_refused_when_guard_is_not_held() {
+        let (backend, _, _, _) = FakeBackend::new();
+        let mut instance = SingleInstance::new(backend);
+        let launched = Cell::new(false);
+        let outcome = instance.restart_elevated(&exe(), |_| {
+            launched.set(true);
+            Ok(())
+        });
+        match outcome {
+            RestartOutcome::Failed { message } => {
+                assert!(message.contains("single-instance guard"));
+                assert!(message.contains("cannot restart"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(!launched.get());
+        assert!(!instance.is_held());
     }
 
     #[test]
