@@ -1160,6 +1160,7 @@ impl TrayApp {
         if self.picker_rx.is_none() {
             self.picker_rx = Some(picker::start());
             self.error = None;
+            self.status = None;
         }
     }
 
@@ -1182,11 +1183,12 @@ impl TrayApp {
                 self.picker_rx = None;
                 match outcome {
                     PickerOutcome::Picked(name) => {
-                        if let Err(err) = self.draft.add_exclusion(&name) {
-                            self.error = Some(err.to_string());
-                        } else {
-                            self.error = None;
-                        }
+                        self.draft.new_exclusion = name;
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Đã chọn {}. Bấm Thêm để xác nhận loại trừ ứng dụng.",
+                            self.draft.new_exclusion
+                        ));
                     }
                     PickerOutcome::Cancelled => {}
                     PickerOutcome::Failed(message) => self.error = Some(message),
@@ -1750,6 +1752,7 @@ impl TrayApp {
                                         *error = Some(err.to_string());
                                     } else {
                                         *error = None;
+                                        *status = None;
                                     }
                                 }
                                 ui.add_space(8.0);
