@@ -86,6 +86,9 @@ machine-wide and needs Administrator rights.
    backend first; only one backend is active at a time. TSF processes reload
    `sev.json` as it changes, so switching backends or editing exclusions takes
    effect without restarting apps.
+   Exiting the tray in TSF mode leaves the TIP active in apps; disable or
+   switch away from S-EV in Windows keyboard settings (or unregister it) to
+   stop TSF input.
 
 ### Removing TSF registration
 
@@ -142,6 +145,12 @@ The settings window contains:
   receive all keys unchanged. **Add foreground app** captures the last active
   non-tray app; you can also type a name and click **Add**.
 - **Save settings** - validates input, writes `sev.json`, and applies changes.
+  The tray-menu/**Toggle Vietnamese input** action and the global hotkey only
+  toggle the saved `enabled` flag; they do not save unsaved backend, exclusion,
+  or hotkey edits in the settings window.
+- **Open Windows keyboard settings** - opens `ms-settings:keyboard` from the
+  settings window at any time. When TSF is selected but S-EV is not enabled,
+  that notice is also shown in the tray tooltip (even if the window is hidden).
 
 Config example:
 
@@ -150,9 +159,12 @@ Config example:
   "enabled": true,
   "backend": "hook",
   "excluded_apps": ["code.exe", "devenv.exe"],
-  "toggle_hotkey": ""
+  "toggle_hotkey": null
 }
 ```
+
+`toggle_hotkey` is `null` when unset; an empty string (`""`) is also accepted
+and saved as `null`.
 
 `sev.json` lives beside `sev-tray.exe`. If it is missing, defaults are used. A
 save writes a temporary file, keeps the previous file as `sev.json.bak`, and

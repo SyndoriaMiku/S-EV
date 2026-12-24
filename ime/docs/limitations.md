@@ -47,11 +47,14 @@ Verification already performed:
   active third-party IME, makes Hook pass keys through and clear its word
   state. Language switching is not handled as a word boundary translation.
 - Keys are translated with `ToUnicodeEx` using the foreground thread's layout.
-  Non-character keys (dead keys, AltGr-only combinations, non-ASCII output) are
-  not Telex input and reset/pass through. Chords with Ctrl, Alt, or Win are
-  never swallowed and end the current word; Windows shortcuts remain with
-  Windows. S-EV does not intercept the toggle hotkey in Hook; it uses
-  `RegisterHotKey`.
+  Modifier/chord checks read async key state (`GetAsyncKeyState`, plus
+  `LLKHF_ALTDOWN` for Alt) and build an explicit 256-byte keyboard-state buffer
+  for Shift/Ctrl/Alt/CapsLock/AltGr instead of trusting the hook thread's
+  `GetKeyboardState`. Non-character keys (dead keys, AltGr-only combinations,
+  non-ASCII output) are not Telex input and reset/pass through. Chords with
+  Ctrl, Alt, or Win are never swallowed and end the current word; Windows
+  shortcuts remain with Windows. S-EV does not intercept the toggle hotkey in
+  Hook; it uses `RegisterHotKey`.
 - Only ASCII letters and Backspace drive Telex; digits, punctuation, spaces,
   Enter, Tab, Esc, navigation keys, and Delete end the word. Words are capped
   at 64 characters; the next key ends the word and passes through.
@@ -78,6 +81,15 @@ Verification already performed:
 
 ### Delivery, timing, and state limits
 
+- Windows can silently remove a low-level hook whose callback exceeds the
+  system low-level hook timeout; there is no direct notification API. The hook
+  thread runs a periodic watchdog (every 30 seconds) that uninstalls and
+  reinstalls the keyboard/mouse hooks on the same thread. If the uninstall
+  reports the handle was already gone, or reinstall fails, the watchdog reports
+  a notice that the tray shows in its status and tooltip and retries later.
+  Periodic re-arming has a brief gap where keys pass through untouched, and
+  detection/recovery is periodic rather than immediate; live timeout removal
+  has not been manually exercised.
 - Hook callbacks never wait on locks. If engine/config state is busy, or the
   foreground snapshot is missing, unreadable, mismatched, or older than 1
   second, the key passes through and S-EV marks a pending reset; the state is
@@ -142,10 +154,13 @@ Verification already performed:
   Notepad. Production TSF typing, composition rendering, and behavior in
   ordinary/elevated apps remain unverified in live applications.
 - S-EV edits only its own TSF composition range (the underlined text it
-  created). It requires the focused context's selection to be collapsed at
-  the composition end before each edit; if the selection moved, is non-empty,
-  or the context/focus/foreground app changes, it ends its composition, resets
-  state, and lets the key pass through. Apps or controls that reject TSF
+  created). When starting a composition, typing a letter over a non-collapsed
+  selection replaces that selected text with the new composition. After each
+  composition edit, S-EV explicitly sets the selection/caret to the composition
+  end. Before subsequent edits, it requires that collapsed selection at the
+  composition end; if the selection moved, is non-collapsed, or the
+  context/focus/foreground app changes, it ends its composition, resets state,
+  and lets the key pass through. Apps or controls that reject TSF
   composition/edit sessions cause S-EV to end/reset its composition and return
   failure/false; keys then go to the app unchanged rather than editing stale
   ranges.
@@ -163,12 +178,16 @@ Verification already performed:
   keyboard layouts; interaction with other IMEs/candidate windows and live
   inline autocomplete selection has not been exercised.
 - `sev.json` is read beside the loaded DLL path (the tray writes beside
-  `sev-tray.exe`; keep both files in the same folder). Each key phase rereads
-  the file and reparses when bytes change, so config edits take effect in
-  other processes without deactivation, but the first key after a save may
-  still run against the previous cached state, and a config change ends any
-  active S-EV composition. A corrupt/unreadable config is treated as inactive
-  by TSF until fixed.
+  `sev-tray.exe`; keep both files in the same folder). Each key event reads the
+  file once (the key-down phase reuses the decision/config from the test phase)
+  and reparses only when bytes change, so config edits take effect in other
+  processes without deactivation; the first key after a save may still run
+  against the previous cached state, and a config change ends any active S-EV
+  composition. A corrupt/unreadable config is treated as inactive by TSF until
+  fixed.
+- Exiting the tray in TSF mode does not unregister or disable the TIP. S-EV
+  remains available in apps until you disable/remove S-EV in Windows keyboard
+  settings or switch to another keyboard/IME.
 
 ## Portable config, tray, and concurrency
 
@@ -202,7 +221,16 @@ Verification already performed:
   by ASCII-lowercased basename only.
 - Hotkey registration is process-wide through `RegisterHotKey`. A conflicting
   hotkey is reported and the previous hotkey stays registered. Hotkey changes
-  apply in both Hook and TSF modes; an empty field means no hotkey.
+  apply in both Hook and TSF modes; an empty field means no hotkey. A
+  hand-edited unparseable hotkey in `sev.json` is treated as unset with a
+  visible diagnostic so the selected backend still starts; a valid requested
+  hotkey whose registration fails still stops backend apply. The tray menu/hotkey
+  enable toggle commits only the saved `enabled` flag and does not save or
+  apply unsaved draft edits (backend, exclusions, hotkey).
+- Settings always expose an **Open Windows keyboard settings** button
+  (`ms-settings:keyboard`), independent of backend switches. Startup notices
+  such as TSF-not-enabled are shown in settings status and the tray tooltip,
+  not only in the hidden settings window.
 
 ## Remaining manual verification
 
