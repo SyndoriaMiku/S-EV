@@ -507,7 +507,8 @@ pub fn unregister_machine_tip() -> std::result::Result<(), TsfError> {
     let elevated =
         is_process_elevated().map_err(|error| to_tsf_error("ElevationCheck", error.code()))?;
     ensure_elevated(elevated)?;
-    let _fixed_path = installed_dll_path()?;
+    // Cleanup is keyed by the fixed S-EV identifiers and must not require the DLL path to
+    // exist or validate; a missing/moved DLL must still be removable.
     unregister_with(&mut RealSystem, true)
 }
 
@@ -968,6 +969,32 @@ mod tests {
         assert_eq!(
             &system.calls[3..],
             [
+                format!("delete_clsid:{}", clsid_registry_subkey()),
+                format!("delete_hkcu:{}", clsid_registry_subkey()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unregistration_does_not_validate_installed_dll_path() {
+        let missing = r"C:\Nope\moved_or_deleted_sev_tsf.dll";
+        assert_eq!(
+            plan_machine_registration(missing).unwrap_err().step,
+            "ValidateDllPath"
+        );
+        let mut system = FakeSystem::default();
+        system.keys.insert(clsid_registry_subkey());
+        system.keys.insert(tip_registry_subkey());
+        system.hkcu_keys.insert(clsid_registry_subkey());
+        unregister_with(&mut system, true).unwrap();
+        assert!(system.keys.is_empty());
+        assert!(system.hkcu_keys.is_empty());
+        assert_eq!(
+            system.calls,
+            [
+                "unregister_category".to_owned(),
+                "unregister_profile".to_owned(),
+                format!("delete_tip:{}", tip_registry_subkey()),
                 format!("delete_clsid:{}", clsid_registry_subkey()),
                 format!("delete_hkcu:{}", clsid_registry_subkey()),
             ]
