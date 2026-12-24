@@ -1,9 +1,11 @@
 //! Portable `sev.json` configuration shared by the tray and input backends.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +65,7 @@ pub enum ConfigError {
     Io(std::io::Error),
     Json(serde_json::Error),
     InvalidExclusion(String),
+    CorruptExisting { reason: String },
 }
 
 impl fmt::Display for ConfigError {
@@ -71,6 +74,9 @@ impl fmt::Display for ConfigError {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Json(err) => write!(f, "invalid JSON: {err}"),
             Self::InvalidExclusion(entry) => write!(f, "invalid excluded app name: {entry:?}"),
+            Self::CorruptExisting { reason } => {
+                write!(f, "refusing to overwrite corrupt config: {reason}")
+            }
         }
     }
 }
@@ -110,16 +116,19 @@ pub fn load(path: &Path) -> LoadResult {
         }
         Err(err) => return defaults_with(ConfigError::Io(err)),
     };
-    match serde_json::from_slice::<Config>(&bytes)
-        .map_err(ConfigError::Json)
-        .and_then(|c| c.normalized())
-    {
+    match parse(&bytes) {
         Ok(config) => LoadResult {
             config,
             diagnostic: None,
         },
         Err(err) => defaults_with(err),
     }
+}
+
+fn parse(bytes: &[u8]) -> Result<Config, ConfigError> {
+    serde_json::from_slice::<Config>(bytes)
+        .map_err(ConfigError::Json)
+        .and_then(|config| config.normalized())
 }
 
 fn defaults_with(err: ConfigError) -> LoadResult {
@@ -129,13 +138,31 @@ fn defaults_with(err: ConfigError) -> LoadResult {
     }
 }
 
-/// Writes a temporary sibling, flushes it, then replaces `path`. The previous file is copied to
-/// `sev.json.bak` before replacement; any failure leaves the active file untouched.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Writes a uniquely named temporary sibling, flushes it, then replaces `path`. The previous file
+/// is copied to `sev.json.bak` before replacement. A corrupt existing file is never overwritten,
+/// so its bytes survive until a human fixes or deletes it. Any failure leaves the active file
+/// untouched.
 pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
     let config = config.normalized()?;
     let json = serde_json::to_vec_pretty(&config).map_err(ConfigError::Json)?;
-    let tmp = sibling(path, ".tmp");
-    let result = write_tmp(&tmp, &json).and_then(|()| {
+    refuse_corrupt_existing(path)?;
+    let tmp = sibling(
+        path,
+        &format!(
+            ".{}-{}.tmp",
+            process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
+    // `create_new` never truncates a file another writer owns, so failure here removes nothing.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(ConfigError::Io)?;
+    let result = write_tmp(file, &json).and_then(|()| {
         if path.exists() {
             fs::copy(path, sibling(path, ".bak")).map_err(ConfigError::Io)?;
         }
@@ -147,8 +174,19 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
     result
 }
 
-fn write_tmp(tmp: &Path, json: &[u8]) -> Result<(), ConfigError> {
-    let mut file = File::create(tmp).map_err(ConfigError::Io)?;
+fn refuse_corrupt_existing(path: &Path) -> Result<(), ConfigError> {
+    match fs::read(path) {
+        Ok(bytes) => parse(&bytes)
+            .map(|_| ())
+            .map_err(|err| ConfigError::CorruptExisting {
+                reason: err.to_string(),
+            }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
+fn write_tmp(mut file: File, json: &[u8]) -> Result<(), ConfigError> {
     file.write_all(json).map_err(ConfigError::Io)?;
     file.sync_all().map_err(ConfigError::Io)
 }

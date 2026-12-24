@@ -1,5 +1,8 @@
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use sev_config::{
     Backend, Config, ConfigError, config_path, is_excluded, load, normalize_exclusion, save,
@@ -10,6 +13,15 @@ fn test_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
@@ -128,32 +140,124 @@ fn save_rejects_invalid_exclusion_without_writing() {
 #[test]
 fn failed_write_keeps_active_config() {
     let dir = test_dir("failed_write");
+    let missing = dir.join("missing");
+    let path = missing.join("sev.json");
+    // The parent directory does not exist, so creating the temporary file fails.
+    assert!(matches!(
+        save(&path, &Config::default()),
+        Err(ConfigError::Io(_))
+    ));
+    assert!(!missing.exists());
+    assert_eq!(file_names(&dir), Vec::<String>::new());
+}
+
+#[cfg(windows)]
+#[test]
+fn rename_failure_keeps_active_config() {
+    let dir = test_dir("rename_failure");
     let path = dir.join("sev.json");
     fs::write(&path, b"{\"enabled\":false}").unwrap();
-    // A directory at the temporary path makes the write fail before the active file is touched.
-    fs::create_dir(dir.join("sev.json.tmp")).unwrap();
+    // Without FILE_SHARE_DELETE, replacing the active file fails after the backup step.
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .open(&path)
+        .unwrap();
     assert!(save(&path, &Config::default()).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"{\"enabled\":false}");
-    assert!(!dir.join("sev.json.bak").exists());
+    assert_eq!(file_names(&dir), ["sev.json", "sev.json.bak"]);
+}
+
+#[test]
+fn foreign_file_at_old_temp_name_is_untouched() {
+    let dir = test_dir("foreign_temp");
+    let path = dir.join("sev.json");
+    fs::write(dir.join("sev.json.tmp"), b"other writer").unwrap();
+    save(&path, &Config::default()).unwrap();
+    assert_eq!(fs::read(dir.join("sev.json.tmp")).unwrap(), b"other writer");
+    assert!(load(&path).config.enabled);
+}
+
+#[test]
+fn concurrent_saves_leave_one_complete_config() {
+    let dir = test_dir("concurrent");
+    let path = dir.join("sev.json");
+    let writers: Vec<_> = (0..4)
+        .map(|id| {
+            let path = path.clone();
+            thread::spawn(move || {
+                for round in 0..25 {
+                    let config = Config {
+                        excluded_apps: (0..200)
+                            .map(|n| format!("w{id}-r{round}-{n}.exe"))
+                            .collect(),
+                        ..Config::default()
+                    };
+                    // Concurrent renames can fail with a sharing violation on Windows; that is
+                    // acceptable as long as the active file is never left partial or mixed.
+                    if let Err(err) = save(&path, &config) {
+                        assert!(matches!(err, ConfigError::Io(_)), "unexpected: {err}");
+                    }
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let result = load(&path);
+    assert_eq!(result.diagnostic, None);
+    assert_eq!(result.config.excluded_apps.len(), 200);
+    let writer = result.config.excluded_apps[0].split("-r").next().unwrap();
+    assert!(
+        result
+            .config
+            .excluded_apps
+            .iter()
+            .all(|app| app.starts_with(&format!("{writer}-r")))
+    );
+    assert!(file_names(&dir).iter().all(|name| !name.ends_with(".tmp")));
+}
+
+#[test]
+fn save_refuses_corrupt_existing_file_on_every_attempt() {
+    let dir = test_dir("refuse_corrupt");
+    let path = dir.join("sev.json");
+    fs::write(&path, b"{ corrupt").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            save(&path, &Config::default()),
+            Err(ConfigError::CorruptExisting { .. })
+        ));
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"{ corrupt");
+    assert_eq!(file_names(&dir), ["sev.json"]);
+}
+
+#[test]
+fn save_refuses_invalid_existing_exclusion() {
+    let path = test_dir("refuse_bad_exclusion").join("sev.json");
+    fs::write(&path, br#"{"excluded_apps": ["bin/code.exe"]}"#).unwrap();
+    assert!(matches!(
+        save(&path, &Config::default()),
+        Err(ConfigError::CorruptExisting { .. })
+    ));
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"excluded_apps": ["bin/code.exe"]}"#
+    );
 }
 
 #[test]
 fn save_keeps_replaced_file_as_backup() {
     let dir = test_dir("backup");
     let path = dir.join("sev.json");
-    fs::write(&path, b"{ corrupt").unwrap();
-    save(
-        &path,
-        &Config {
-            enabled: false,
-            ..Config::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(fs::read(dir.join("sev.json.bak")).unwrap(), b"{ corrupt");
-
+    fs::write(&path, b"{\"enabled\":false}").unwrap();
     save(&path, &Config::default()).unwrap();
-    assert!(!load(&dir.join("sev.json.bak")).config.enabled);
+    assert_eq!(
+        fs::read(dir.join("sev.json.bak")).unwrap(),
+        b"{\"enabled\":false}"
+    );
     assert!(load(&path).config.enabled);
-    assert!(!dir.join("sev.json.tmp").exists());
+    assert_eq!(file_names(&dir), ["sev.json", "sev.json.bak"]);
 }
