@@ -17,10 +17,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::UI::TextServices::{
     IEnumTfDocumentMgrs, IEnumTfFunctionProviders, ITfCompartmentMgr, ITfContext, ITfDocumentMgr,
-    ITfFunctionProvider, ITfKeyEventSink, ITfSource, ITfSource_Impl, ITfTextInputProcessor,
-    ITfTextInputProcessorEx, ITfThreadMgr, ITfThreadMgr_Impl,
+    ITfFunctionProvider, ITfKeyEventSink, ITfKeystrokeMgr, ITfKeystrokeMgr_Impl,
+    ITfTextInputProcessor, ITfTextInputProcessorEx, ITfThreadMgr, ITfThreadMgr_Impl,
+    TF_PRESERVEDKEY,
 };
-use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
+use windows::core::{BOOL, BSTR, GUID, IUnknown, Interface, Ref, implement};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -159,12 +160,11 @@ fn elevated_registration_follows_machine_wide_sequence_and_rolls_back_on_failure
 
 #[derive(Default)]
 struct FakeThreadMgrState {
-    advised: Vec<GUID>,
+    advised: Vec<(u32, bool)>,
     unadvised: Vec<u32>,
-    next_cookie: u32,
 }
 
-#[implement(ITfThreadMgr, ITfSource)]
+#[implement(ITfThreadMgr, ITfKeystrokeMgr)]
 struct FakeThreadMgr {
     state: Arc<Mutex<FakeThreadMgrState>>,
 }
@@ -212,18 +212,100 @@ impl ITfThreadMgr_Impl for FakeThreadMgr_Impl {
     }
 }
 
-impl ITfSource_Impl for FakeThreadMgr_Impl {
-    fn AdviseSink(&self, riid: *const GUID, _punk: Ref<IUnknown>) -> windows::core::Result<u32> {
-        let mut state = self.state.lock().unwrap();
-        // SAFETY: COM passes a valid riid pointer for AdviseSink.
-        state.advised.push(unsafe { *riid });
-        let cookie = state.next_cookie;
-        state.next_cookie += 1;
-        Ok(cookie)
-    }
-    fn UnadviseSink(&self, dwcookie: u32) -> windows::core::Result<()> {
-        self.state.lock().unwrap().unadvised.push(dwcookie);
+impl ITfKeystrokeMgr_Impl for FakeThreadMgr_Impl {
+    fn AdviseKeyEventSink(
+        &self,
+        tid: u32,
+        _psink: Ref<ITfKeyEventSink>,
+        fforeground: BOOL,
+    ) -> windows::core::Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .advised
+            .push((tid, fforeground.as_bool()));
         Ok(())
+    }
+
+    fn UnadviseKeyEventSink(&self, tid: u32) -> windows::core::Result<()> {
+        self.state.lock().unwrap().unadvised.push(tid);
+        Ok(())
+    }
+
+    fn GetForeground(&self) -> windows::core::Result<GUID> {
+        Ok(GUID::from_u128(0))
+    }
+
+    fn TestKeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn TestKeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn KeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn KeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn GetPreservedKey(
+        &self,
+        _pic: Ref<ITfContext>,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<GUID> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    fn IsPreservedKey(
+        &self,
+        _rguid: *const GUID,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn PreserveKey(
+        &self,
+        _tid: u32,
+        _rguid: *const GUID,
+        _prekey: *const TF_PRESERVEDKEY,
+        _pchdesc: &windows::core::PCWSTR,
+        _cchdesc: u32,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn UnpreserveKey(
+        &self,
+        _rguid: *const GUID,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn SetPreservedKeyDescription(
+        &self,
+        _rguid: *const GUID,
+        _pchdesc: &windows::core::PCWSTR,
+        _cchdesc: u32,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn GetPreservedKeyDescription(&self, _rguid: *const GUID) -> windows::core::Result<BSTR> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    fn SimulatePreservedKey(
+        &self,
+        _pic: Ref<ITfContext>,
+        _rguid: *const GUID,
+    ) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
     }
 }
 
@@ -257,10 +339,7 @@ fn com_factory_and_tip_interfaces_support_activation_and_deactivation() {
     let ex: ITfTextInputProcessorEx = tip.cast().unwrap();
     let key: ITfKeyEventSink = tip.cast().unwrap();
 
-    let state = Arc::new(Mutex::new(FakeThreadMgrState {
-        next_cookie: 7,
-        ..Default::default()
-    }));
+    let state = Arc::new(Mutex::new(FakeThreadMgrState::default()));
     let fake = FakeThreadMgr {
         state: Arc::clone(&state),
     };
@@ -270,11 +349,11 @@ fn com_factory_and_tip_interfaces_support_activation_and_deactivation() {
     unsafe { ex.ActivateEx(&tim, 0x1234, 0) }.unwrap();
     {
         let state = state.lock().unwrap();
-        assert_eq!(state.advised, vec![ITfKeyEventSink::IID]);
+        assert_eq!(state.advised, vec![(0x1234, true)]);
     }
     // SAFETY: deactivates the same TIP instance.
     unsafe { ex.Deactivate() }.unwrap();
-    assert_eq!(state.lock().unwrap().unadvised, vec![7]);
+    assert_eq!(state.lock().unwrap().unadvised, vec![0x1234]);
 
     drop(ex);
     drop(key);
@@ -606,20 +685,17 @@ fn base_activation_and_inactive_key_sink_boundaries_are_safe() {
     // SAFETY: focus callback on inactive TIP is a no-op.
     unsafe { key.OnSetFocus(true) }.unwrap();
 
-    let state = Arc::new(Mutex::new(FakeThreadMgrState {
-        next_cookie: 11,
-        ..Default::default()
-    }));
+    let state = Arc::new(Mutex::new(FakeThreadMgrState::default()));
     let tim: ITfThreadMgr = FakeThreadMgr {
         state: Arc::clone(&state),
     }
     .into();
     // SAFETY: fake thread manager is a live COM object on this thread.
     unsafe { base.Activate(&tim, 9) }.unwrap();
-    assert_eq!(state.lock().unwrap().advised, vec![ITfKeyEventSink::IID]);
+    assert_eq!(state.lock().unwrap().advised, vec![(9, true)]);
     // SAFETY: deactivates the same TIP instance.
     unsafe { base.Deactivate() }.unwrap();
-    assert_eq!(state.lock().unwrap().unadvised, vec![11]);
+    assert_eq!(state.lock().unwrap().unadvised, vec![9]);
 
     drop(tip);
     drop(base);

@@ -41,6 +41,11 @@ pub(crate) const TIP_PROFILE: u128 = 0xa3d9c8e4_2b7f_4c61_9d25_7e8f1a6b4c02;
 /// en-US; like EVKey, the keyboard entry lives under English (United States), so no vi-VN
 /// language/keyboard needs to be added. The profile is installed disabled for the user to enable.
 pub(crate) const LANGID_EN_US: u16 = 0x0409;
+/// US keyboard layout HKL; passing it as RegisterProfile's substitute layout makes Windows list
+/// the TIP as an English (United States) keyboard entry (the same approach EVKey uses).
+pub(crate) fn en_us_layout_hkl() -> HKL {
+    HKL(0x0409_0409 as *mut std::ffi::c_void)
+}
 /// Display name shown in Windows keyboard settings.
 pub(crate) const TIP_DESCRIPTION: &str = "S-EV Vietnamese";
 
@@ -331,7 +336,7 @@ impl RegistrationSystem for RealSystem {
                 &desc,
                 &icon,
                 0,
-                HKL::default(),
+                en_us_layout_hkl(),
                 0,
                 false,
                 0,
@@ -1013,6 +1018,7 @@ mod tests {
     #[test]
     fn production_tip_identifiers_are_stable_and_distinct() {
         assert_eq!(LANGID_EN_US, 0x0409);
+        assert_eq!(en_us_layout_hkl().0 as usize, 0x0409_0409);
         assert_eq!(TIP_DESCRIPTION, "S-EV Vietnamese");
         assert_ne!(TIP_CLSID, TIP_PROFILE);
         assert_eq!(

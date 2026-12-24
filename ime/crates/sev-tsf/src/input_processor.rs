@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
-    ITfEditSession, ITfEditSession_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfSource,
+    ITfEditSession, ITfEditSession_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
     ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfThreadMgr, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_DEFAULT_SELECTION, TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
@@ -345,7 +345,6 @@ struct Meta {
     tid: u32,
     last_context: Option<ITfContext>,
     composition: Option<ITfComposition>,
-    key_cookie: Option<u32>,
     thread_mgr: Option<ITfThreadMgr>,
     pending: Option<PendingKey>,
     foreground: Option<(isize, Option<String>)>,
@@ -1121,15 +1120,13 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
         return Ok(());
     }
     let _ = current_config(shared)?;
-    let mut cookie = None;
     let mut thread_mgr = None;
     if let Some(tim) = ptim {
-        let source: ITfSource = tim.cast()?;
+        let key_event_mgr: ITfKeystrokeMgr = tim.cast()?;
         let sink: ITfKeyEventSink = CallbackSink::new_object(shared.clone()).into();
-        let sink_unknown: IUnknown = sink.cast()?;
-        // SAFETY: thread manager is live; the sink is alive through the AdviseSink call.
-        let advised = unsafe { source.AdviseSink(&ITfKeyEventSink::IID, &sink_unknown) }?;
-        cookie = Some(advised);
+        // SAFETY: the thread manager is live and the sink stays alive through the advise call
+        // (TSF holds its own reference after AdviseKeyEventSink succeeds).
+        unsafe { key_event_mgr.AdviseKeyEventSink(tid, &sink, true) }?;
         thread_mgr = Some(tim.clone());
     }
     {
@@ -1139,7 +1136,6 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
         meta.composition = None;
         meta.pending = None;
         meta.foreground = None;
-        meta.key_cookie = cookie;
         meta.thread_mgr = thread_mgr;
     }
     lock_service(shared)?.reset();
@@ -1152,14 +1148,14 @@ fn deactivate(shared: &Rc<Shared>) -> Result<()> {
         return Err(E_UNEXPECTED.into());
     }
     shared.active.store(false, Ordering::SeqCst);
-    let (thread_mgr, cookie) = {
+    let (thread_mgr, tid) = {
         let mut meta = lock_meta(shared)?;
-        (meta.thread_mgr.take(), meta.key_cookie.take())
+        (meta.thread_mgr.take(), meta.tid)
     };
-    if let (Some(tim), Some(cookie)) = (thread_mgr, cookie) {
-        if let Ok(source) = tim.cast::<ITfSource>() {
-            // SAFETY: cookie came from AdviseSink on this same source.
-            let _ = unsafe { source.UnadviseSink(cookie) };
+    if let Some(tim) = thread_mgr {
+        if let Ok(key_event_mgr) = tim.cast::<ITfKeystrokeMgr>() {
+            // SAFETY: tid was used to advise this sink on the same thread manager.
+            let _ = unsafe { key_event_mgr.UnadviseKeyEventSink(tid) };
         }
     }
     let context = lock_meta(shared)?.last_context.clone();

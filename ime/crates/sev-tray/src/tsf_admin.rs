@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -52,6 +53,7 @@ pub enum TsfAdminError {
     MissingDll(PathBuf),
     LoadDll(String),
     MissingExport(&'static str),
+    ComInit(i32),
     DllCall(i32),
 }
 
@@ -79,6 +81,11 @@ impl fmt::Display for TsfAdminError {
             ),
             Self::LoadDll(message) => write!(f, "could not load sev_tsf.dll: {message}"),
             Self::MissingExport(name) => write!(f, "sev_tsf.dll does not export {name}"),
+            Self::ComInit(code) => write!(
+                f,
+                "COM initialization failed before TSF helper call (HRESULT 0x{:08X})",
+                *code as u32
+            ),
             Self::DllCall(code) => {
                 write!(f, "TSF DLL call failed (HRESULT 0x{:08X})", *code as u32)
             }
@@ -238,14 +245,27 @@ pub fn run_tsf_helper(action: TsfAdminAction) -> Result<(), String> {
         let _ = unsafe { FreeLibrary(module) };
         return Err(TsfAdminError::MissingExport(export_name).to_string());
     };
+    // DllRegisterServer/DllUnregisterServer use TSF COM objects, so COM must be initialized
+    // on this helper thread just as regsvr32 does before calling the DLL export.
+    // SAFETY: paired with CoUninitialize below when successful.
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if com_initialized.is_err() {
+        // SAFETY: unloads the module we loaded.
+        let _ = unsafe { FreeLibrary(module) };
+        return Err(TsfAdminError::ComInit(com_initialized.0).to_string());
+    }
     // SAFETY: the export has the standard `HRESULT (STDAPICALLTYPE *)()` signature.
-    let hr = unsafe { function() };
+    // Read as HRESULT (i32): a negative HRESULT zero-extended into the isize return value
+    // would otherwise look positive on x64.
+    let hr = unsafe { function() } as i32;
+    // SAFETY: balances the successful CoInitializeEx above on this thread.
+    unsafe { CoUninitialize() };
     // SAFETY: unloads the module we loaded.
     let _ = unsafe { FreeLibrary(module) };
     if hr >= 0 {
         Ok(())
     } else {
-        Err(TsfAdminError::DllCall(hr as i32).to_string())
+        Err(TsfAdminError::DllCall(hr).to_string())
     }
 }
 
