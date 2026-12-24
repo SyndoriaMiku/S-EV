@@ -33,7 +33,7 @@ use windows::Win32::UI::TextServices::{
     TF_DEFAULT_SELECTION, TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
+use windows::core::{BOOL, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::com_server::{LiveGuard, module_path};
 
@@ -1112,7 +1112,12 @@ fn composition_terminated(shared: &Rc<Shared>) -> Result<()> {
     Ok(())
 }
 
-fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
+fn activate_with(
+    shared: &Rc<Shared>,
+    ptim: Option<&ITfThreadMgr>,
+    tid: u32,
+    sink: Option<ITfKeyEventSink>,
+) -> Result<()> {
     if blocked_owner(shared) {
         return Err(E_UNEXPECTED.into());
     }
@@ -1121,9 +1126,8 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
     }
     let _ = current_config(shared)?;
     let mut thread_mgr = None;
-    if let Some(tim) = ptim {
+    if let (Some(tim), Some(sink)) = (ptim, sink) {
         let key_event_mgr: ITfKeystrokeMgr = tim.cast()?;
-        let sink: ITfKeyEventSink = CallbackSink::new_object(shared.clone()).into();
         // SAFETY: the thread manager is live and the sink stays alive through the advise call
         // (TSF holds its own reference after AdviseKeyEventSink succeeds).
         unsafe { key_event_mgr.AdviseKeyEventSink(tid, &sink, true) }?;
@@ -1194,7 +1198,8 @@ impl Drop for Tip {
 
 impl ITfTextInputProcessor_Impl for Tip_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid))
+        let sink: ITfKeyEventSink = self.to_interface();
+        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid, Some(sink)))
     }
     fn Deactivate(&self) -> Result<()> {
         guard_result(|| deactivate(&self.shared))
@@ -1203,47 +1208,12 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
 
 impl ITfTextInputProcessorEx_Impl for Tip_Impl {
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
-        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid))
+        let sink: ITfKeyEventSink = self.to_interface();
+        guard_result(|| activate_with(&self.shared, ptim.as_ref(), tid, Some(sink)))
     }
 }
 
 impl ITfKeyEventSink_Impl for Tip_Impl {
-    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
-        guard_result(|| key_set_focus(&self.shared, fforeground))
-    }
-    fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| key_test_down(&self.shared, pic, wparam, lparam))
-    }
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| key_down(&self.shared, pic, wparam, lparam))
-    }
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
-        guarded_bool(|| Ok(BOOL(0)))
-    }
-}
-
-#[implement(ITfKeyEventSink)]
-struct CallbackSink {
-    shared: Rc<Shared>,
-    _live: LiveGuard,
-}
-
-impl CallbackSink {
-    fn new_object(shared: Rc<Shared>) -> Self {
-        Self {
-            shared,
-            _live: LiveGuard::new(),
-        }
-    }
-}
-
-impl ITfKeyEventSink_Impl for CallbackSink_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         guard_result(|| key_set_focus(&self.shared, fforeground))
     }
@@ -1851,7 +1821,7 @@ mod tests {
 
     fn activated_shared(config_path: Option<PathBuf>) -> Rc<Shared> {
         let shared = Rc::new(Shared::new(config_path));
-        activate_with(&shared, None, 9).unwrap();
+        activate_with(&shared, None, 9, None).unwrap();
         shared
     }
 
