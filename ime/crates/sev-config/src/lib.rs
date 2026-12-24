@@ -26,6 +26,7 @@ pub struct Config {
     pub backend: Backend,
     pub excluded_apps: Vec<String>,
     pub toggle_hotkey: Option<String>,
+    pub start_with_windows: bool,
 }
 
 impl Default for Config {
@@ -35,6 +36,7 @@ impl Default for Config {
             backend: Backend::Hook,
             excluded_apps: Vec::new(),
             toggle_hotkey: None,
+            start_with_windows: false,
         }
     }
 }
