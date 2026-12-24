@@ -10,10 +10,11 @@ use sev_hook::ElevationError;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOW,
-    SetForegroundWindow, ShowWindow,
+    BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::PCWSTR;
 
 use crate::backend::{BackendManager, BackendOps, SystemOps};
 use crate::picker::{self, PickerOutcome};
@@ -76,19 +77,51 @@ fn tray_icon(enabled: bool) -> Result<Icon, String> {
         .map_err(|err| format!("could not create tray icon: {err}"))
 }
 
-fn activate_own_window() {
-    let title: Vec<u16> = "S-EV Bộ gõ Tiếng Việt"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let class: Vec<u16> = "Window Class".encode_utf16().chain(Some(0)).collect();
+fn own_window() -> Option<windows::Win32::Foundation::HWND> {
+    let title = windows::core::w!("S-EV Bộ gõ Tiếng Việt");
+    let class = windows::core::w!("Window Class");
     // SAFETY: both pointers are valid NUL-terminated UTF-16 string literals.
-    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) }) else {
+    let hwnd = unsafe { FindWindowW(class, title) }.ok()?;
+    (!hwnd.0.is_null()).then_some(hwnd)
+}
+
+fn apply_popup_chrome(compact: bool) {
+    let Some(hwnd) = own_window() else {
         return;
     };
-    if hwnd.0.is_null() {
-        return;
+    // SAFETY: hwnd belongs to this process; style flags are updated on the live window.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if compact {
+            (current | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0
+        } else {
+            (current & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0
+        };
+        if next == current {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        let after = if compact {
+            Some(HWND_TOPMOST)
+        } else {
+            Some(HWND_NOTOPMOST)
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
+}
+
+fn activate_own_window() {
+    let Some(hwnd) = own_window() else {
+        return;
+    };
     // SAFETY: hwnd belongs to this process; attaching to the current foreground thread
     // lets SetForegroundWindow bring the tray window forward when Windows foreground lock is active.
     unsafe {
@@ -1052,6 +1085,7 @@ impl TrayApp {
         self.focus_delay = 1;
         self.hide_frames = 0;
         self.section = section;
+        apply_popup_chrome(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::Normal,
@@ -1103,6 +1137,7 @@ impl TrayApp {
         self.focus_delay = 1;
         self.hide_frames = 0;
         self.window_visible = true;
+        apply_popup_chrome(true);
         self.apply_compact_window(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1925,11 +1960,16 @@ impl eframe::App for TrayApp {
         if self.focus_delay > 0 {
             self.focus_delay -= 1;
         } else if self.window_visible && self.focus_attempts > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             activate_own_window();
             self.focus_attempts -= 1;
         }
+        if self.window_visible {
+            apply_popup_chrome(self.compact_panel);
+        }
         if self.compact_panel && self.window_visible {
-            let focused = ctx.input(|input| input.focused);
+            let focused = ctx.input(|input| input.focused)
+                || own_window().is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() });
             let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
             let mut hide = escape;
             if focused {

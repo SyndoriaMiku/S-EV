@@ -59,6 +59,11 @@ Verification already performed:
   window picker (**Kéo chọn cửa sổ**, tested by dragging onto Notepad and saving
   `notepad.exe`), and kept EVKey compatibility as a one-time **Nhập từ EVKey**
   import. The update button was checked against GitHub's Release API.
+- Compact tray panel follow-up: right-click now shows the panel as a borderless
+  tool window (`WS_EX_TOOLWINDOW`, no taskbar button/Alt-Tab entry), brings it to
+  the foreground even when another app was active, and hides it when clicking
+  outside or pressing Esc. Double-click still restores the normal settings
+  window in the taskbar.
 
 ## Hook backend (`backend: "hook"`)
 
