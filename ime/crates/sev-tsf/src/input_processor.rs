@@ -628,6 +628,10 @@ fn selection_matches_composition(
     }
     // SAFETY: GetSelection returned one owned range in selection.range.
     let selection_range = unsafe { ManuallyDrop::take(&mut selection.range) }.ok_or(E_FAIL)?;
+    // SAFETY: a non-collapsed selection is not a safe caret for owned composition.
+    if !unsafe { selection_range.IsEmpty(ec) }?.as_bool() {
+        return Ok(false);
+    }
     let caret = selection_range;
     // SAFETY: collapse the selection copy at the caret for comparison.
     unsafe { caret.Collapse(ec, TF_ANCHOR_END) }?;
@@ -917,10 +921,10 @@ fn key_test_phase(
     } else {
         translated
     };
-    let intent = if modifier_only {
-        KeyIntent::Pass
-    } else if context_changed && has_composition {
+    let intent = if has_composition && (context_changed || !active_now) {
         KeyIntent::End
+    } else if modifier_only {
+        KeyIntent::Pass
     } else {
         lock_service(shared)?.classify(KeyInput {
             active: active_now,
@@ -930,9 +934,12 @@ fn key_test_phase(
             backspace,
         })
     };
+    let preserve_owned_context = has_composition && context_changed;
     let mut meta = lock_meta(shared)?;
-    if let Some(current) = context.as_ref() {
-        meta.last_context = Some(current.clone());
+    if !preserve_owned_context {
+        if let Some(current) = context.as_ref() {
+            meta.last_context = Some(current.clone());
+        }
     }
     match intent {
         KeyIntent::Pass => {
@@ -988,15 +995,21 @@ fn key_down_with_foreground(
     let pic = context.cloned();
     let pending = {
         let mut meta = lock_meta(shared)?;
-        if let Some(context) = pic.clone() {
-            meta.last_context = Some(context);
+        let pending = meta.pending.take();
+        if pending.is_none() {
+            if let Some(context) = pic.clone() {
+                meta.last_context = Some(context);
+            }
         }
-        meta.pending.take()
+        pending
     };
     let Some(pending) = pending else {
         return Ok(BOOL(0));
     };
     if pending.vk != vk {
+        if let Some(context) = pic.clone() {
+            lock_meta(shared)?.last_context = Some(context);
+        }
         return Ok(BOOL(0));
     }
     let config = current_config(shared)?;
@@ -1009,6 +1022,9 @@ fn key_down_with_foreground(
     if pending.intent == KeyIntent::End || !active_now {
         let target = pending.target.or(current_context);
         let _ = end_owned_composition(shared, target.as_ref());
+        if let Some(context) = pic.clone() {
+            lock_meta(shared)?.last_context = Some(context);
+        }
         return Ok(BOOL(0));
     }
     let target = pending.target.or(current_context);
@@ -1032,6 +1048,9 @@ fn key_down_with_foreground(
             ActionOutcome::Failed
         }
     };
+    if let Some(context) = pic.clone() {
+        lock_meta(shared)?.last_context = Some(context);
+    }
     Ok(BOOL(match outcome {
         ActionOutcome::Applied => 1,
         _ => 0,
@@ -2126,6 +2145,123 @@ mod tests {
         assert_eq!(state.borrow().end_calls, 0);
         assert!(!lock_service(&shared).unwrap().has_composition());
         assert!(lock_meta(&shared).unwrap().composition.is_none());
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+    #[test]
+    fn modifier_only_ends_composition_when_backend_changes() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert!(state.borrow().composition_active);
+
+        sev_config::save(&config_path, &Config::default()).unwrap(); // Backend::Hook
+        let vk = VK_SHIFT.0 as u32;
+        let test = key_test_phase(
+            &shared,
+            Some(&context),
+            vk,
+            Some("notepad.exe"),
+            true,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(test.as_bool());
+        let down =
+            key_down_with_foreground(&shared, Some(&context), vk, Some("notepad.exe")).unwrap();
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "a");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn modifier_only_does_not_discard_context_change_end() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (first_state, first_context) = new_context();
+        let (second_state, second_context) = new_context();
+        assert!(type_char(&shared, &first_context, 'a', "notepad.exe").as_bool());
+        assert!(first_state.borrow().composition_active);
+
+        let vk = VK_SHIFT.0 as u32;
+        let test = key_test_phase(
+            &shared,
+            Some(&second_context),
+            vk,
+            Some("notepad.exe"),
+            true,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(test.as_bool());
+        assert_eq!(first_state.borrow().end_calls, 0);
+        let down =
+            key_down_with_foreground(&shared, Some(&second_context), vk, Some("notepad.exe"))
+                .unwrap();
+        assert!(!down.as_bool());
+        assert_eq!(first_state.borrow().end_calls, 1);
+        assert_eq!(second_state.borrow().end_calls, 0);
+        assert!(!first_state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        assert!(type_char(&shared, &second_context, 'b', "notepad.exe").as_bool());
+        assert_eq!(second_state.borrow().text, "b");
+        assert!(second_state.borrow().composition_active);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn exclusion_reload_ends_active_composition() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert!(state.borrow().composition_active);
+
+        sev_config::save(
+            &config_path,
+            &Config {
+                enabled: true,
+                backend: Backend::Tsf,
+                excluded_apps: vec!["notepad.exe".into()],
+                toggle_hotkey: None,
+            },
+        )
+        .unwrap();
+        let (test, down) = press(&shared, &context, 0x42, Some('b'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "a");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn non_collapsed_selection_ending_at_composition_end_does_not_pass() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "a");
+        // A non-collapsed selection that happens to end at the composition end.
+        state.borrow_mut().selection_start = 0;
+        state.borrow_mut().selection_end = 1;
+        let (test, down) = press(&shared, &context, 0x42, Some('b'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "a");
         let _ = fs::remove_dir_all(config_path.parent().unwrap());
     }
 }
