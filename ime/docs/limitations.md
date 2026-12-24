@@ -17,6 +17,18 @@ Verification already performed:
 - Task 7 verified the release x64 `sev-tray.exe` and `sev_tsf.dll` are x64 PE
   files and that `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- Live follow-up (2026-12-24, physical keyboard): Hook passed ordinary and
+  elevated Notepad checks (`tieengs` → `tiếng`, `thuowngf` → `thường`,
+  `hoaf` → `hòa`, `thuys` → `thúy`, `khoer` → `khỏe`, `dd` → `đ`), Backspace
+  exactly once (`abc` → `ab`), and physical Ctrl+A pass-through. This check
+  also found and fixed a live-only `ImmIsIME` false positive for the US layout.
+- Live TSF follow-up registered the production DLL machine-wide and exposed
+  three fixes: the `en-US` substitute layout is now passed to `RegisterProfile`
+  (so the entry appears under English (United States) as S-EV Vietnamese),
+  key events are advised through `ITfKeystrokeMgr::AdviseKeyEventSink` (not
+  `ITfSource`), and the tray helper initializes COM before calling the DLL
+  export. Full live TSF typing/composition verification is still pending after
+  those fixes; the temporary debug registration must be cleaned up first.
 
 ## Hook backend (`backend: "hook"`)
 

@@ -189,9 +189,12 @@ and refuses to save until you fix or delete the corrupt file.
   UAC. **TSF** requires Administrator registration, a fixed DLL path, and
   selecting S-EV in Windows keyboard settings.
 - **Verification status:** the release x64 artifacts exist as valid x64 PE
-  files and the automated workspace tests and clippy checks pass. The manual
-  end-to-end matrix (ordinary/elevated Notepad typing, Word, browser and search
-  suggestions, VS Code IntelliSense, Windows Terminal, excluded apps, both
-  backends, repeated Backspace, UAC restart, and HKLM register/unregister with
-  the release DLL) has **not** been run yet; see
+  files and the automated workspace tests, fmt and clippy checks pass. A live
+  follow-up check passed **Hook** Telex typing in ordinary and elevated Notepad
+  (`tiếng`, `thường`, `hòa`, `thúy`, `khỏe`, `đ`), single Backspace
+  (`abc` → `ab`), and Ctrl+A pass-through. The remaining manual matrix
+  (Word, browser and search suggestions, VS Code IntelliSense, Windows Terminal,
+  excluded apps, TSF production typing/selection/composition, repeated
+  Backspace, and final TSF register/unregister cleanup) is still **not fully
+  verified**; see
   [`docs/limitations.md`](docs/limitations.md#remaining-manual-verification).
