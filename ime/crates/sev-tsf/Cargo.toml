@@ -1,0 +1,14 @@
+[package]
+name = "sev-tsf"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sev-config = { path = "../sev-config" }
+sev-core = { path = "../sev-core" }
+windows.workspace = true
+windows-core.workspace = true

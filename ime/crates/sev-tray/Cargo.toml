@@ -1,0 +1,13 @@
+[package]
+name = "sev-tray"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sev-config = { path = "../sev-config" }
+sev-hook = { path = "../sev-hook" }
+sev-tsf = { path = "../sev-tsf" }
+eframe.workspace = true
+tray-icon.workspace = true
+windows.workspace = true
