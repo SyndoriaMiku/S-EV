@@ -4,13 +4,18 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod context;
 pub mod edit_diff;
 pub mod hook_thread;
 pub mod input;
 
+pub use context::{Snapshot, telex_active};
 pub use edit_diff::{Edit, edit_diff};
-pub use hook_thread::{HookController, HookError};
-pub use input::{Engine, KeyEvent, MAX_WORD_CHARS, Origin, Step, decide_key, origin_of};
+pub use hook_thread::{HookController, HookError, relaunch_elevated};
+pub use input::{
+    Delivery, Engine, InputSink, KeyEvent, MAX_WORD_CHARS, Origin, Step, classify_delivery,
+    decide_key, origin_of,
+};
 
 /// Shell verb for an explicitly user-requested elevated relaunch.
 pub const RUNAS_VERB: &str = "runas";
@@ -60,10 +65,4 @@ impl std::error::Error for ElevationError {}
 /// Validates that `exe` is `sev-tray.exe` and prepares the `runas` request. Pure: launches nothing.
 pub fn elevation_request(exe: &Path) -> Result<ElevationRequest, ElevationError> {
     hook_thread::elevation_request(exe)
-}
-
-/// Relaunches `exe` elevated with the `runas` verb. Call only from an explicit user choice;
-/// cancellation returns `ElevationError::Cancelled` and leaves the current process running.
-pub fn relaunch_elevated(exe: &Path) -> Result<(), ElevationError> {
-    hook_thread::relaunch_elevated(exe)
 }

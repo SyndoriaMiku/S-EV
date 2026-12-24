@@ -6,6 +6,13 @@ pub struct Edit {
     pub insert: Vec<u16>,
 }
 
+impl Edit {
+    /// Keyboard events needed to send this edit: one key-down and one key-up per backspace or UTF-16 unit.
+    pub fn event_count(&self) -> usize {
+        (self.backspaces as usize + self.insert.len()) * 2
+    }
+}
+
 /// Keeps the longest common prefix of Unicode scalars. Every remaining scalar of `shown` costs
 /// one backspace; `insert` is encoded as UTF-16 for `SendInput`.
 pub fn edit_diff(shown: &str, desired: &str) -> Edit {
@@ -56,5 +63,12 @@ mod tests {
                 "{shown:?} -> {desired:?}"
             );
         }
+    }
+
+    #[test]
+    fn event_count_is_one_down_and_up_per_unit() {
+        assert_eq!(edit_diff("", "").event_count(), 0);
+        assert_eq!(edit_diff("ab", "").event_count(), 4);
+        assert_eq!(edit_diff("", "𝔸").event_count(), 4);
     }
 }

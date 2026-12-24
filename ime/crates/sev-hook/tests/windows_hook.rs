@@ -1,14 +1,14 @@
-//! Windows integration checks for the Hook backend. All hooks are installed and torn down in
-//! this test process only; no keystrokes are sent to other applications and nothing is logged.
+//! Windows integration checks for the Hook backend. Hooks are installed and torn down in this
+//! test process only; no keystrokes are sent to other applications and nothing is logged.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use sev_config::Config;
-use sev_hook::edit_diff::{Edit, edit_diff};
+use sev_hook::edit_diff::edit_diff;
 use sev_hook::hook_thread::{edit_inputs, is_supported_layout, process_basename};
-use sev_hook::input::{Engine, KeyEvent, Origin, SEV_EXTRA_INFO, Step, decide_key, origin_of};
+use sev_hook::input::{Origin, SEV_EXTRA_INFO, origin_of};
 use sev_hook::{
     ElevationError, ElevationRequest, HookController, RUNAS_VERB, TRAY_EXE_NAME, elevation_request,
 };
@@ -24,7 +24,7 @@ fn key_input(input: &INPUT) -> &windows::Win32::UI::Input::KeyboardAndMouse::KEY
 
 #[test]
 fn hook_controller_installs_and_stops_within_bounded_time() {
-    // Disabled config: the hooks stay installed for a moment but never inject into the user's apps.
+    // Disabled config: hooks stay installed but never inject into the user's apps.
     let config = Arc::new(RwLock::new(Config {
         enabled: false,
         ..Config::default()
@@ -45,53 +45,10 @@ fn hook_controller_installs_and_stops_within_bounded_time() {
 }
 
 #[test]
-fn tagged_synthetic_input_never_changes_the_engine_word() {
+fn synthetic_tag_is_recognized_on_the_hook_path() {
     assert_eq!(origin_of(true, SEV_EXTRA_INFO), Origin::Sev);
-    assert_eq!(origin_of(false, 0), Origin::Physical);
     assert_eq!(origin_of(true, 0), Origin::Other);
-
-    let mut engine = Engine::default();
-    let letter = |c: char| KeyEvent {
-        vk: c.to_ascii_uppercase() as u32,
-        key_up: false,
-        origin: Origin::Physical,
-        translated: Some(c),
-        chord: false,
-        foreground_changed: false,
-        active: true,
-    };
-    let _ = decide_key(&mut engine, &letter('a'));
-
-    // Simulate the tagged input the hook would receive back from its own SendInput batch.
-    for c in ['x', 'y'] {
-        let tagged = KeyEvent {
-            origin: origin_of(true, SEV_EXTRA_INFO),
-            ..letter(c)
-        };
-        assert_eq!(decide_key(&mut engine, &tagged), Step::Pass);
-    }
-    let tagged_backspace = KeyEvent {
-        vk: VK_BACK.0 as u32,
-        translated: None,
-        origin: origin_of(true, SEV_EXTRA_INFO),
-        ..letter('a')
-    };
-    assert_eq!(decide_key(&mut engine, &tagged_backspace), Step::Pass);
-
-    // The word is still just "a": one physical Backspace deletes exactly one shown character.
-    let physical_backspace = KeyEvent {
-        vk: VK_BACK.0 as u32,
-        translated: None,
-        ..letter('a')
-    };
-    assert_eq!(
-        decide_key(&mut engine, &physical_backspace),
-        Step::Replace(Edit {
-            backspaces: 1,
-            insert: vec![],
-        })
-    );
-    assert_eq!(decide_key(&mut engine, &physical_backspace), Step::Pass);
+    assert_eq!(origin_of(false, 0), Origin::Physical);
 }
 
 #[test]
