@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod evkey;
 mod settings;
 mod single_instance;
 mod tsf_admin;

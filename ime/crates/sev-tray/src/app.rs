@@ -23,6 +23,44 @@ const MENU_SETTINGS: &str = "sev-open-settings";
 const MENU_TOGGLE: &str = "sev-toggle-input";
 const MENU_EXIT: &str = "sev-exit";
 
+const BG: egui::Color32 = egui::Color32::from_rgb(18, 20, 19);
+const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 23);
+const SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(18, 20, 19);
+const CONTENT_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 23);
+const SURFACE: egui::Color32 = egui::Color32::from_rgb(29, 33, 31);
+const SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(37, 42, 39);
+const INPUT_BG: egui::Color32 = egui::Color32::from_rgb(15, 17, 16);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(47, 53, 49);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(236, 233, 223);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(154, 159, 149);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(224, 118, 86);
+const ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(24, 17, 14);
+const SUCCESS: egui::Color32 = egui::Color32::from_rgb(137, 181, 140);
+const WARNING: egui::Color32 = egui::Color32::from_rgb(221, 177, 99);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(226, 117, 108);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsSection {
+    #[default]
+    Overview,
+    Hotkeys,
+    Apps,
+    System,
+    About,
+}
+
+impl SettingsSection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Gõ tiếng Việt",
+            Self::Hotkeys => "Phím tắt",
+            Self::Apps => "Ứng dụng",
+            Self::System => "Hệ thống",
+            Self::About => "Thông tin",
+        }
+    }
+}
+
 struct MenuIds {
     settings: MenuId,
     toggle: MenuId,
@@ -98,6 +136,295 @@ fn apply_services<H: HotkeyApi, O: BackendOps>(
     config: &Config,
 ) -> Result<(), String> {
     apply_services_with_diagnostic(hotkeys, backend, config).map(|_| ())
+}
+
+fn custom_family(name: &str) -> egui::FontFamily {
+    egui::FontFamily::Name(name.into())
+}
+
+fn display_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, custom_family("sev-display"))
+}
+
+fn strong_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, custom_family("sev-strong"))
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let base_fallback = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut proportional = base_fallback.clone();
+    let mut loaded_ui = false;
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert(
+            "sev-ui".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        proportional.insert(0, "sev-ui".to_owned());
+        loaded_ui = true;
+    }
+    let mut strong = proportional.clone();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts.font_data.insert(
+            "sev-strong".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        strong.insert(0, "sev-strong".to_owned());
+    }
+    let mut display = proportional.clone();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\bahnschrift.ttf") {
+        fonts.font_data.insert(
+            "sev-display".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        display.insert(0, "sev-display".to_owned());
+    }
+    let mut monospace = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    if loaded_ui {
+        monospace.push("sev-ui".to_owned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, proportional);
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, monospace);
+    fonts.families.insert(custom_family("sev-strong"), strong);
+    fonts.families.insert(custom_family("sev-display"), display);
+    ctx.set_fonts(fonts);
+}
+
+fn setup_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = BG;
+    style.visuals.extreme_bg_color = INPUT_BG;
+    style.visuals.text_edit_bg_color = Some(INPUT_BG);
+    style.visuals.window_stroke = egui::Stroke::new(1.0, BORDER);
+    style.visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(224, 118, 86, 80);
+    style.visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    style.visuals.widgets.noninteractive.bg_fill = SURFACE;
+    style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.inactive.bg_fill = SURFACE;
+    style.visuals.widgets.inactive.weak_bg_fill = SURFACE;
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+    style.visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
+    style.visuals.widgets.active.bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.active.weak_bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size = egui::vec2(36.0, 28.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+fn surface<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(18, 16))
+        .show(ui, add)
+        .inner
+}
+
+fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .font(display_font(27.0))
+            .color(TEXT),
+    );
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(subtitle).size(13.0).color(MUTED));
+    ui.add_space(14.0);
+}
+
+fn group_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .font(strong_font(14.5))
+            .color(TEXT),
+    );
+    ui.add_space(2.0);
+}
+
+fn muted_note(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(12.5).color(MUTED));
+}
+
+fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.into())
+            .font(strong_font(13.5))
+            .color(ON_ACCENT),
+    )
+    .fill(ACCENT)
+    .stroke(egui::Stroke::NONE)
+    .corner_radius(7.0)
+}
+
+fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.into())
+            .font(strong_font(13.0))
+            .color(TEXT),
+    )
+    .fill(SURFACE)
+    .stroke(egui::Stroke::NONE)
+    .corner_radius(7.0)
+}
+
+fn text_button(text: impl Into<String>, color: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.into()).size(12.5).color(color))
+        .frame(false)
+        .corner_radius(5.0)
+}
+
+fn segment_button(ui: &mut egui::Ui, text: &str, selected: bool, width: f32) -> egui::Response {
+    let button = egui::Button::new(
+        egui::RichText::new(text)
+            .font(strong_font(13.0))
+            .color(if selected { ON_ACCENT } else { MUTED }),
+    )
+    .fill(if selected { ACCENT } else { INPUT_BG })
+    .stroke(egui::Stroke::NONE)
+    .corner_radius(7.0)
+    .min_size(egui::vec2(width, 30.0));
+    ui.add(button)
+}
+
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 22.0), egui::Sense::click());
+    let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(11),
+        if *on { ACCENT } else { INPUT_BG },
+    );
+    let knob_x = if *on {
+        rect.right() - 11.0
+    } else {
+        rect.left() + 11.0
+    };
+    painter.circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        7.5,
+        if *on { ON_ACCENT } else { MUTED },
+    );
+    response
+}
+
+fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .font(strong_font(14.5))
+                    .color(TEXT),
+            );
+            ui.label(egui::RichText::new(detail).size(12.5).color(MUTED));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, on);
+        });
+    });
+}
+
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+}
+
+fn key_value_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(13.0).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value)
+                    .font(strong_font(13.0))
+                    .color(TEXT),
+            );
+        });
+    });
+}
+
+fn notice(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(12.5).color(color));
+        });
+    ui.add_space(6.0);
+}
+
+fn header_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+        add(ui);
+    });
+}
+
+fn fixed_field(ui: &mut egui::Ui, text: &str, width: f32) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(strong_font(13.5))
+                    .color(TEXT),
+            );
+        },
+    );
+}
+
+fn sidebar_item(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), SURFACE);
+    } else if response.hovered() {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), SURFACE_HOVER);
+    }
+    painter.text(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        strong_font(14.0),
+        if selected { ACCENT } else { MUTED },
+    );
+    response.clicked()
 }
 
 fn tooltip_text(config: &Config, error: Option<&str>, status: Option<&str>) -> String {
@@ -213,6 +540,9 @@ struct TrayApp {
     menu_ids: MenuIds,
     window_visible: bool,
     shutdown: bool,
+    window_sized: bool,
+    section: SettingsSection,
+    evkey_path: Option<PathBuf>,
     error: Option<String>,
     status: Option<String>,
 }
@@ -343,8 +673,30 @@ impl TrayApp {
         }
     }
 
+    fn apply_window_size(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(920.0, 700.0)));
+        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+            let outer = egui::vec2(920.0 + 16.0, 700.0 + 39.0);
+            let position = egui::pos2(
+                ((monitor.x - outer.x) * 0.5).max(0.0),
+                ((monitor.y - outer.y) * 0.5).max(0.0),
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+        self.window_sized = true;
+    }
+
+    fn ensure_window_size(&mut self, ctx: &egui::Context, actual: Option<egui::Vec2>) {
+        let wrong_size =
+            actual.is_some_and(|size| (size.x - 920.0).abs() > 1.0 || (size.y - 700.0).abs() > 1.0);
+        if !self.window_sized || wrong_size {
+            self.apply_window_size(ctx);
+        }
+    }
+
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.tsf_state = self.tsf_admin.state();
+        self.apply_window_size(ctx);
         self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -424,149 +776,558 @@ impl TrayApp {
                 error,
                 status,
                 tsf_state,
+                section,
+                evkey_path,
                 ..
             } = self;
-            egui::CentralPanel::default().show(root_ui, |ui| {
-                ui.heading("S-EV Settings");
-                let active = match backend.active() {
-                    Some(Backend::Hook) => "Hook",
-                    Some(Backend::Tsf) => "TSF",
-                    None => "none",
-                };
-                let registered = hotkeys
-                    .current()
-                    .map_or("none", |hotkey| hotkey.label.as_str());
-                ui.label(format!(
-                    "Active backend: {active} | Registered hotkey: {registered}"
-                ));
-                ui.label(format!("Config file: {}", controller.path().display()));
-                ui.label(
-                "sev.json is portable and lives beside sev-tray.exe. Keep that folder writable; \
-                 a failed save leaves the previous config unchanged.",
-            );
-                if let Some(diagnostic) = controller.diagnostic() {
-                    ui.colored_label(egui::Color32::YELLOW, diagnostic);
-                }
-                if let Some(message) = error.as_ref() {
-                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), message);
-                }
-                if let Some(message) = status.as_ref() {
-                    ui.colored_label(egui::Color32::LIGHT_GREEN, message);
-                }
-                ui.separator();
 
-                ui.checkbox(&mut draft.enabled, "Enable Vietnamese input");
-                ui.horizontal(|ui| {
-                    ui.label("Backend:");
-                    ui.selectable_value(&mut draft.backend, Backend::Hook, "Hook");
-                    ui.selectable_value(&mut draft.backend, Backend::Tsf, "TSF");
-                });
-                match draft.backend {
-                    Backend::Hook => {
-                        ui.label(
-                            "Hook: low-level keyboard hook inside the tray. Works without TSF \
-                         registration; Administrator apps need the tray to run as Administrator.",
-                        );
-                    }
-                    Backend::Tsf => {
-                        ui.label(
-                            "TSF: system text service. Add S-EV in Windows keyboard settings and \
-                         select it; only one backend runs at a time.",
-                        );
-                    }
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Toggle hotkey:");
-                    ui.text_edit_singleline(&mut draft.toggle_hotkey);
-                });
-                ui.label("Optional, empty means off. Examples: Ctrl+Shift+V, Alt+F8, or F8.");
-
-                ui.separator();
-                ui.label("Excluded apps receive keys unchanged:");
-                let mut remove_index = None;
-                for (index, app) in draft.excluded_apps.iter().enumerate() {
+            egui::Panel::top("sev_header")
+                .frame(
+                    egui::Frame::new()
+                        .fill(HEADER_BG)
+                        .inner_margin(egui::Margin::symmetric(22, 14)),
+                )
+                .show(root_ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.monospace(app);
-                        if ui.button("Remove").clicked() {
-                            remove_index = Some(index);
-                        }
+                        ui.label(
+                            egui::RichText::new("S-EV")
+                                .font(display_font(23.0))
+                                .color(TEXT),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new("Bộ gõ Tiếng Việt")
+                                .size(13.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        });
                     });
-                }
-                if let Some(index) = remove_index {
-                    draft.remove_exclusion(index);
-                }
-                ui.horizontal(|ui| {
-                    let response = ui.text_edit_singleline(&mut draft.new_exclusion);
-                    let enter = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui.button("Add").clicked() || enter {
-                        if let Err(err) = draft.add_new_exclusion() {
-                            *error = Some(err.to_string());
-                        } else {
-                            *error = None;
-                        }
-                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        header_field(ui, "Bật / Tắt", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if segment_button(ui, "Tắt", !draft.enabled, 52.0).clicked() {
+                                    draft.enabled = false;
+                                }
+                                if segment_button(ui, "Bật", draft.enabled, 52.0).clicked() {
+                                    draft.enabled = true;
+                                }
+                            });
+                        });
+                        ui.add_space(24.0);
+                        header_field(ui, "Bảng mã", |ui| fixed_field(ui, "Unicode", 86.0));
+                        ui.add_space(24.0);
+                        header_field(ui, "Kiểu gõ", |ui| fixed_field(ui, "Telex", 58.0));
+                        ui.add_space(24.0);
+                        header_field(ui, "Cơ chế", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if segment_button(ui, "Hook", draft.backend == Backend::Hook, 62.0)
+                                    .clicked()
+                                {
+                                    draft.backend = Backend::Hook;
+                                }
+                                if segment_button(ui, "TSF", draft.backend == Backend::Tsf, 54.0)
+                                    .clicked()
+                                {
+                                    draft.backend = Backend::Tsf;
+                                }
+                            });
+                        });
+                    });
                 });
-                if ui.button("Add foreground app").clicked() {
-                    match foreground.last_app().map(str::to_owned) {
-                        Some(name) => match draft.add_foreground_exclusion(&name) {
-                            Ok(()) => *error = None,
-                            Err(err) => *error = Some(err.to_string()),
-                        },
-                        None => *error = Some(
-                            "No previously active app is available yet. Switch to the app you want to exclude, then return here."
-                                .to_owned(),
-                        ),
-                    }
-                }
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save settings").clicked() {
-                        save = true;
+            egui::Panel::bottom("sev_footer")
+                .frame(
+                    egui::Frame::new()
+                        .fill(HEADER_BG)
+                        .inner_margin(egui::Margin::symmetric(22, 10)),
+                )
+                .show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Cấu hình: {}",
+                                controller.path().display()
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized([132.0, 34.0], primary_button("Lưu cài đặt"))
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                        });
+                    });
+                });
+
+            egui::Panel::left("sev_sidebar")
+                .exact_size(184.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(SIDEBAR_BG)
+                        .inner_margin(egui::Margin::symmetric(14, 18)),
+                )
+                .show(root_ui, |ui| {
+                    for item in [
+                        SettingsSection::Overview,
+                        SettingsSection::Hotkeys,
+                        SettingsSection::Apps,
+                        SettingsSection::System,
+                        SettingsSection::About,
+                    ] {
+                        if sidebar_item(ui, *section == item, item.label()) {
+                            *section = item;
+                        }
+                        ui.add_space(3.0);
                     }
                 });
-                if ui.button("Open Windows keyboard settings").clicked() {
-                    open_keyboard = true;
-                }
-                ui.separator();
-                ui.label("TSF text service registration");
-                ui.label(format!("TSF status: {}", tsf_admin::state_label(*tsf_state)));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !tsf_state.registered,
-                            egui::Button::new("Register TSF (Administrator)"),
-                        )
-                        .clicked()
-                    {
-                        tsf_action = Some(TsfAdminAction::Register);
+
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(CONTENT_BG)
+                        .inner_margin(egui::Margin::symmetric(28, 24)),
+                )
+                .show(root_ui, |ui| {
+                    if let Some(diagnostic) = controller.diagnostic() {
+                        notice(ui, diagnostic, WARNING);
                     }
-                    if ui
-                        .add_enabled(
-                            tsf_state.registered,
-                            egui::Button::new("Unregister TSF (Administrator)"),
-                        )
-                        .clicked()
-                    {
-                        tsf_action = Some(TsfAdminAction::Unregister);
+                    if let Some(message) = error.as_ref() {
+                        notice(ui, message, DANGER);
                     }
+                    if let Some(message) = status.as_ref() {
+                        notice(ui, message, SUCCESS);
+                    }
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match *section {
+                            SettingsSection::Overview => {
+                                section_heading(
+                                    ui,
+                                    SettingsSection::Overview.label(),
+                                    "Telex cho Windows 64-bit. Chọn một cơ chế và dùng ngay.",
+                                );
+                                surface(ui, |ui| {
+                                    toggle_row(
+                                        ui,
+                                        "Bật gõ tiếng Việt",
+                                        "Tắt để gõ tiếng Anh hoàn toàn. Phím tắt toàn cục cũng bật/tắt mục này.",
+                                        &mut draft.enabled,
+                                    );
+                                });
+                                ui.add_space(24.0);
+                                group_title(ui, "Hiện tại");
+                                ui.add_space(6.0);
+                                let active = match backend.active() {
+                                    Some(Backend::Hook) => "Hook",
+                                    Some(Backend::Tsf) => "TSF",
+                                    None => "Chưa chạy",
+                                };
+                                let registered = hotkeys
+                                    .current()
+                                    .map_or("Không có", |hotkey| hotkey.label.as_str());
+                                key_value_row(ui, "Cơ chế đang chạy", active);
+                                ui.add_space(4.0);
+                                key_value_row(ui, "Phím tắt toàn cục", registered);
+                                ui.add_space(24.0);
+                                group_title(ui, "Cơ chế đang chọn");
+                                ui.add_space(4.0);
+                                match draft.backend {
+                                    Backend::Hook => {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Hook bắt phím ở mức hệ thống trong tray, không cần đăng ký TSF.",
+                                            )
+                                            .size(13.0)
+                                            .color(TEXT),
+                                        );
+                                        ui.add_space(4.0);
+                                        muted_note(
+                                            ui,
+                                            "Để gõ trong ứng dụng Administrator, khởi động lại tray bằng quyền Administrator ở mục Hệ thống.",
+                                        );
+                                    }
+                                    Backend::Tsf => {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "TSF là text service tích hợp vào Windows.",
+                                            )
+                                            .size(13.0)
+                                            .color(TEXT),
+                                        );
+                                        ui.add_space(4.0);
+                                        muted_note(
+                                            ui,
+                                            "Cần đăng ký TSF, thêm S-EV Vietnamese trong bàn phím Windows và chọn S-EV. Chỉ một cơ chế chạy tại một thời điểm.",
+                                        );
+                                    }
+                                }
+                            }
+                            SettingsSection::Hotkeys => {
+                                section_heading(
+                                    ui,
+                                    SettingsSection::Hotkeys.label(),
+                                    "Một phím tắt toàn cục để bật hoặc tắt nhanh chế độ gõ tiếng Việt.",
+                                );
+                                group_title(ui, "Phím chuyển Bật / Tắt");
+                                ui.add_space(4.0);
+                                muted_note(ui, "Để trống nếu không muốn dùng phím tắt toàn cục.");
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.toggle_hotkey)
+                                        .hint_text("Ví dụ: Ctrl+Shift+V")
+                                        .desired_width(360.0)
+                                        .margin(egui::Margin::symmetric(12, 9)),
+                                );
+                                ui.add_space(8.0);
+                                muted_note(
+                                    ui,
+                                    "Ví dụ: Ctrl+Shift+V, Alt+F8 hoặc F8. Phím tắt được áp dụng sau khi bấm Lưu cài đặt.",
+                                );
+                                ui.add_space(22.0);
+                                let registered = hotkeys
+                                    .current()
+                                    .map_or("Không có", |hotkey| hotkey.label.as_str());
+                                group_title(ui, "Đang đăng ký");
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(registered).size(13.0).color(TEXT));
+                            }
+                            SettingsSection::Apps => {
+                                section_heading(
+                                    ui,
+                                    SettingsSection::Apps.label(),
+                                    "Ứng dụng dưới đây nhận phím nguyên văn, không qua S-EV.",
+                                );
+                                group_title(ui, "Đang loại trừ");
+                                ui.add_space(6.0);
+                                let mut remove_index = None;
+                                let apps = draft.excluded_apps.clone();
+                                if apps.is_empty() {
+                                    muted_note(ui, "Chưa loại trừ ứng dụng nào.");
+                                    ui.add_space(10.0);
+                                } else {
+                                    for (index, app) in apps.iter().enumerate() {
+                                        egui::Frame::new()
+                                            .fill(SURFACE)
+                                            .corner_radius(7.0)
+                                            .inner_margin(egui::Margin::symmetric(14, 10))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(app.as_str())
+                                                            .size(13.0)
+                                                            .color(TEXT),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .add(text_button("Xóa", DANGER))
+                                                                .clicked()
+                                                            {
+                                                                remove_index = Some(index);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                                if let Some(index) = remove_index {
+                                    draft.remove_exclusion(index);
+                                }
+                                ui.add_space(16.0);
+                                group_title(ui, "Thêm ứng dụng");
+                                ui.add_space(4.0);
+                                muted_note(
+                                    ui,
+                                    "Nhập tên file .exe, ví dụ chrome.exe hoặc notepad.exe.",
+                                );
+                                ui.add_space(8.0);
+                                let mut add = false;
+                                ui.horizontal(|ui| {
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut draft.new_exclusion)
+                                            .hint_text("chrome.exe")
+                                            .desired_width(280.0)
+                                            .margin(egui::Margin::symmetric(12, 9)),
+                                    );
+                                    let enter = response.lost_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                    if ui.add(secondary_button("Thêm")).clicked() || enter {
+                                        add = true;
+                                    }
+                                });
+                                if add {
+                                    if let Err(err) = draft.add_new_exclusion() {
+                                        *error = Some(err.to_string());
+                                    } else {
+                                        *error = None;
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(secondary_button("Thêm app hiện tại")).clicked() {
+                                        match foreground.last_app().map(str::to_owned) {
+                                            Some(name) => match draft.add_foreground_exclusion(&name)
+                                            {
+                                                Ok(()) => *error = None,
+                                                Err(err) => *error = Some(err.to_string()),
+                                            },
+                                            None => {
+                                                *error = Some(
+                                                    "No previously active app is available yet. Switch to the app you want to exclude, then return here."
+                                                        .to_owned(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if let Some(app) = foreground.last_app() {
+                                        muted_note(ui, &format!("Vừa hoạt động: {app}"));
+                                    }
+                                });
+                                ui.add_space(22.0);
+                                group_title(ui, "Tương thích EVKey");
+                                ui.add_space(4.0);
+                                if let Some(path) = evkey_path.as_deref() {
+                                    match sev_config::evkey::load_exclusions(path) {
+                                        Ok(evkey_apps) => {
+                                            muted_note(
+                                                ui,
+                                                &format!(
+                                                    "Tìm thấy {} — {} ứng dụng đang tắt tiếng Việt (vn=2).",
+                                                    path.display(),
+                                                    evkey_apps.len()
+                                                ),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .add(secondary_button("Nhập từ EVKey"))
+                                                    .clicked()
+                                                {
+                                                    let before = draft.excluded_apps.len();
+                                                    *error = None;
+                                                    for app in &evkey_apps {
+                                                        if let Err(err) = draft.add_exclusion(app) {
+                                                            *error = Some(err.to_string());
+                                                            break;
+                                                        }
+                                                    }
+                                                    let added = draft
+                                                        .excluded_apps
+                                                        .len()
+                                                        .saturating_sub(before);
+                                                    *status = Some(format!(
+                                                        "Đã nhập {added} ứng dụng từ EVKey. Bấm Lưu cài đặt để áp dụng."
+                                                    ));
+                                                }
+                                                if ui
+                                                    .add(secondary_button(
+                                                        "Ghi danh sách hiện tại sang EVKey",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    if draft.excluded_apps.is_empty() {
+                                                        *error = Some(
+                                                            "Chưa có ứng dụng nào để ghi sang EVKey."
+                                                                .to_owned(),
+                                                        );
+                                                        *status = None;
+                                                    } else {
+                                                        match sev_config::evkey::save_merged_exclusions(
+                                                            path,
+                                                            &draft.excluded_apps,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                *error = None;
+                                                                *status = Some(format!(
+                                                                    "Đã ghi {} ứng dụng sang EVKey (sao lưu setting.tree.bak).",
+                                                                    draft.excluded_apps.len()
+                                                                ));
+                                                            }
+                                                            Err(err) => {
+                                                                *error = Some(format!(
+                                                                    "Không ghi được setting.tree của EVKey: {err}"
+                                                                ));
+                                                                *status = None;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+                                            muted_note(
+                                                ui,
+                                                "Nhập thêm các app EVKey đang tắt vào danh sách S-EV. Ghi cập nhật special_cases trong setting.tree và giữ bản sao lưu setting.tree.bak; nên đóng EVKey trước khi ghi.",
+                                            );
+                                        }
+                                        Err(err) => {
+                                            muted_note(
+                                                ui,
+                                                &format!(
+                                                    "Không đọc được {}: {err}",
+                                                    path.display()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    muted_note(
+                                        ui,
+                                        "Không tìm thấy setting.tree của EVKey. Đặt biến EVKEY_DIR hoặc EVKEY_SETTING nếu EVKey cài ở vị trí khác.",
+                                    );
+                                }
+                            }
+                            SettingsSection::System => {
+                                section_heading(
+                                    ui,
+                                    SettingsSection::System.label(),
+                                    "Đăng ký TSF, quyền Administrator và tệp cấu hình portable.",
+                                );
+                                group_title(ui, "Text Services Framework (TSF)");
+                                ui.add_space(4.0);
+                                let (state_text, state_color) =
+                                    match (tsf_state.registered, tsf_state.enabled) {
+                                        (false, _) => ("Chưa đăng ký", MUTED),
+                                        (true, false) => (
+                                            "Đã đăng ký nhưng chưa bật trong bàn phím Windows",
+                                            WARNING,
+                                        ),
+                                        (true, true) => (
+                                            "Đã đăng ký và đã bật trong bàn phím Windows",
+                                            SUCCESS,
+                                        ),
+                                    };
+                                ui.horizontal(|ui| {
+                                    status_dot(ui, state_color);
+                                    ui.label(
+                                        egui::RichText::new(state_text).size(13.0).color(TEXT),
+                                    )
+                                    .on_hover_text(tsf_admin::state_label(*tsf_state));
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !tsf_state.registered,
+                                            primary_button("Đăng ký TSF (Quản trị)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        tsf_action = Some(TsfAdminAction::Register);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            tsf_state.registered,
+                                            secondary_button("Gỡ đăng ký TSF (Quản trị)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        tsf_action = Some(TsfAdminAction::Unregister);
+                                    }
+                                    if ui
+                                        .add(secondary_button("Mở cài đặt bàn phím Windows"))
+                                        .clicked()
+                                    {
+                                        open_keyboard = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                muted_note(
+                                    ui,
+                                    "Windows sẽ hỏi UAC. Giữ nguyên vị trí sev_tsf.dll sau khi đăng ký. Trong Windows Settings, thêm và bật S-EV Vietnamese dưới English (United States) rồi chọn S-EV.",
+                                );
+                                ui.add_space(24.0);
+                                group_title(ui, "Hook và quyền Administrator");
+                                ui.add_space(4.0);
+                                muted_note(
+                                    ui,
+                                    "Hook chỉ gõ được vào ứng dụng Administrator khi tray cũng chạy Administrator. Windows sẽ hỏi UAC.",
+                                );
+                                ui.add_space(8.0);
+                                if controller.restart_elevated_available() {
+                                    if ui
+                                        .add(secondary_button(
+                                            "Khởi động lại bằng quyền Administrator",
+                                        ))
+                                        .clicked()
+                                    {
+                                        restart = true;
+                                    }
+                                } else {
+                                    muted_note(ui, "Khả dụng khi cơ chế đã lưu là Hook.");
+                                }
+                                ui.add_space(24.0);
+                                group_title(ui, "Tệp cấu hình");
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(controller.path().display().to_string())
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                muted_note(
+                                    ui,
+                                    "sev.json nằm cạnh sev-tray.exe; thư mục phải ghi được. Nếu lưu thất bại, cấu hình cũ được giữ nguyên.",
+                                );
+                            }
+                            SettingsSection::About => {
+                                section_heading(
+                                    ui,
+                                    SettingsSection::About.label(),
+                                    "Bộ gõ Tiếng Việt Telex cho Windows 64-bit.",
+                                );
+                                group_title(ui, "S-EV");
+                                ui.add_space(4.0);
+                                muted_note(
+                                    ui,
+                                    &format!(
+                                        "Phiên bản {} — viết bằng Rust, giao diện tham khảo EVKey.",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                );
+                                ui.add_space(20.0);
+                                group_title(ui, "Điểm chính");
+                                ui.add_space(6.0);
+                                for line in [
+                                    "Telex linh hoạt: phím dấu và phím mũ/móc gõ trước hoặc sau phụ âm cuối.",
+                                    "Đặt dấu kiểu cũ: hòa, thúy, khỏe; âm tiết đóng đặt dấu ở nguyên âm cuối: đoạn, toán.",
+                                    "Hai cơ chế Hook và TSF, chỉ một cơ chế chạy tại một thời điểm.",
+                                    "Loại trừ theo ứng dụng .exe, nhập và ghi danh sách tương thích setting.tree của EVKey.",
+                                    "Phím tắt toàn cục tùy chọn và cấu hình portable sev.json cạnh sev-tray.exe.",
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(line).size(13.0).color(TEXT),
+                                    );
+                                    ui.add_space(7.0);
+                                }
+                                ui.add_space(14.0);
+                                group_title(ui, "Dùng chung với bộ gõ khác");
+                                ui.add_space(4.0);
+                                muted_note(
+                                    ui,
+                                    "Chỉ chọn một bộ gõ tại một thời điểm. Tắt các bộ gõ khác như EVKey khi đang dùng S-EV, đặc biệt khi cả hai cùng đăng ký dưới English (United States).",
+                                );
+                            }
+                        });
                 });
-                ui.label(
-                    "Windows shows a UAC prompt. Keep sev_tsf.dll in this folder after registration.",
-                );
-                if controller.restart_elevated_available() {
-                    ui.separator();
-                    ui.label(
-                        "Hook can type into Administrator windows only when the tray runs as \
-                     Administrator. Windows shows a UAC prompt.",
-                    );
-                    if ui.button("Restart as Administrator").clicked() {
-                        restart = true;
-                    }
-                }
-            });
         }
         if save {
             self.save_draft();
@@ -603,6 +1364,10 @@ impl eframe::App for TrayApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.window_visible && !self.shutdown {
+            let actual = ui
+                .ctx()
+                .input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
+            self.ensure_window_size(ui.ctx(), actual);
             self.draw_settings(ui);
         }
     }
@@ -637,6 +1402,9 @@ pub fn run() -> Result<(), String> {
         menu_ids: MenuIds::default(),
         window_visible: false,
         shutdown: false,
+        window_sized: false,
+        section: SettingsSection::default(),
+        evkey_path: crate::evkey::find_setting_path(),
         error: None,
         status: None,
     };
@@ -653,16 +1421,20 @@ pub fn run() -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("S-EV Settings")
-            .with_inner_size([560.0, 560.0])
-            .with_min_inner_size([420.0, 420.0])
+            .with_title("S-EV Bộ gõ Tiếng Việt")
+            .with_inner_size([920.0, 700.0])
+            .with_resizable(false)
             .with_visible(false),
+        persist_window: false,
+        centered: true,
         ..Default::default()
     };
     let app_result = eframe::run_native(
-        "S-EV",
+        "S-EV Tray",
         options,
-        Box::new(move |_creation| {
+        Box::new(move |creation| {
+            setup_fonts(&creation.egui_ctx);
+            setup_style(&creation.egui_ctx);
             let (tray, ids) =
                 create_tray().map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(err))

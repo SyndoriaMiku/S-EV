@@ -25,10 +25,23 @@ Verification already performed:
 - Live TSF follow-up registered the production DLL machine-wide and exposed
   three fixes: the `en-US` substitute layout is now passed to `RegisterProfile`
   (so the entry appears under English (United States) as S-EV Vietnamese),
-  key events are advised through `ITfKeystrokeMgr::AdviseKeyEventSink` (not
-  `ITfSource`), and the tray helper initializes COM before calling the DLL
-  export. Full live TSF typing/composition verification is still pending after
-  those fixes; the temporary debug registration must be cleaned up first.
+  key events are advised through `ITfKeystrokeMgr::AdviseKeyEventSink` on the
+  TIP object itself, and the tray helper initializes COM before calling the DLL
+  export. Real TSF typing was then verified in a Win32 edit control:
+  `ddoanj` → `đoạn`, `sess` → `ses`, `session` → `sesion`, `hoaf` → `hòa`,
+  `tieengs` → `tiếng`, `thuowngf` → `thường`, `toans` → `toán`.
+  Synthetic key injection did not reach the TSF key sink in the Windows 11
+  Notepad host before the Notepad automation could be completed, so Notepad TSF
+  typing remains a manual check.
+- Live follow-up fixes to the shared Telex engine (both backends): repeating
+  the active tone key now cancels the tone and types that key literally
+  (`sé` + `s` → `ses`), and closed syllables place the tone on the last vowel
+  (`ddoanj` → `đoạn`, `toans` → `toán`, `hoangf` → `hoàng`, `thuyr` → `thủy`).
+  EVKey `setting.tree` compatibility was added for the app exclusion list:
+  parse `special_cases` (`vn=2`), `blacklist`, `off_vn`, `on_vn`, import into
+  S-EV, and merge current exclusions into EVKey's `special_cases` with a
+  `setting.tree.bak` backup. The parser was checked against the 99 apps in
+  `original/setting.tree` and a merge result contains the new entries.
 
 ## Hook backend (`backend: "hook"`)
 
@@ -237,7 +250,13 @@ Verification already performed:
   history that ignores `sev-tray.exe`; it captures the last other foreground
   app, so a very short-lived window may not be the one recorded. Type the
   executable name manually if the wrong app is captured. Exclusion matching is
-  by ASCII-lowercased basename only.
+  by ASCII-lowercased basename only. EVKey compatibility reads either its
+  registered `InprocServer32` folder or `EVKEY_DIR`/`EVKEY_PATH`/standard
+  folders; it only imports EVKey `special_cases` entries with `vn=2` (plus
+  `blacklist`/`off_vn`, minus `on_vn`/`vn=1`) and only adds/updates `vn=2`
+  entries when writing back, leaving other EVKey per-app options untouched.
+  Close EVKey before writing its `setting.tree` so EVKey does not overwrite the
+  change on exit.
 - Hotkey registration is process-wide through `RegisterHotKey`. A conflicting
   hotkey is reported and the previous hotkey stays registered. Hotkey changes
   apply in both Hook and TSF modes; an empty field means no hotkey. A

@@ -1,5 +1,7 @@
 //! Portable `sev.json` configuration shared by the tray and input backends.
 
+pub mod evkey;
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};

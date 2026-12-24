@@ -126,23 +126,33 @@ keyboard entry under **English (United States)**, so you do not need to add
 
 ## Settings and `sev.json`
 
-The settings window contains:
+The settings window uses a dark EVKey-inspired layout: a top strip with
+**Bật / Tắt**, **Bảng mã**, **Kiểu gõ**, and **Cơ chế**, a sidebar with
+**Gõ tiếng Việt**, **Phím tắt**, **Ứng dụng**, **Hệ thống**, and **Thông tin**,
+and a fixed **Lưu cài đặt** button in the bottom bar.
 
-- **Enable Vietnamese input** - master on/off switch (also toggled by the tray
-  menu and the optional hotkey).
-- **Backend: Hook / TSF** - saved to `backend` as `hook` or `tsf`.
-- **Toggle hotkey** - optional; leave empty for off. Examples: `Ctrl+Shift+V`,
-  `Alt+F8`, or `F8`. Modifiers are `Ctrl`, `Alt`, `Shift`, `Win`; the key must be
-  a letter, digit, or `F1`-`F24`. Letters and digits need a modifier; function
-  keys may be used alone. Unsupported keys and duplicate modifiers are
-  rejected. A hotkey already owned by another program is reported and the
-  previous registration is restored when possible.
-- **Excluded apps** - executable basenames (for example `code.exe`), matched
+- **Gõ tiếng Việt** - master on/off switch (also toggled by the tray menu and
+  the optional hotkey), current active backend/hotkey, and a short description
+  of the selected backend.
+- **Phím tắt** - optional global toggle hotkey; leave empty for off. Examples:
+  `Ctrl+Shift+V`, `Alt+F8`, or `F8`. Modifiers are `Ctrl`, `Alt`, `Shift`, `Win`;
+  the key must be a letter, digit, or `F1`-`F24`. Letters and digits need a
+  modifier; function keys may be used alone. Unsupported keys and duplicate
+  modifiers are rejected. A hotkey already owned by another program is reported
+  and the previous registration is restored when possible.
+- **Ứng dụng** - executable basenames (for example `code.exe`), matched
   case-insensitively against the foreground app's `.exe` name. Excluded apps
-  receive all keys unchanged. **Add foreground app** captures the last active
-  non-tray app; you can also type a name and click **Add**.
-- **Save settings** - validates input, writes `sev.json`, and applies changes.
-  The tray-menu/**Toggle Vietnamese input** action and the global hotkey only
+  receive all keys unchanged. **Thêm app hiện tại** captures the last active
+  non-tray app; you can also type a name and click **Thêm**. The same screen
+  has an **EVKey compatibility** section: it finds EVKey's `setting.tree`
+  (registered CLSID path, `EVKEY_DIR`/`EVKEY_PATH`, or standard folders),
+  shows how many apps EVKey disables (`special_cases` with `vn=2`, plus
+  `blacklist`/`off_vn`, minus `on_vn`/`vn=1`), and lets you import those apps
+  into S-EV or write S-EV's current exclusions into EVKey's `special_cases`
+  entries. The EVKey write updates/creates `vn=2` entries, keeps other EVKey
+  settings, and saves `setting.tree.bak` first.
+- **Lưu cài đặt** - validates input, writes `sev.json`, and applies changes.
+  The tray-menu **Toggle Vietnamese input** action and the global hotkey only
   toggle the saved `enabled` flag; they do not save unsaved backend, exclusion,
   or hotkey edits in the settings window.
 - **Open Windows keyboard settings** - opens `ms-settings:keyboard` from the
@@ -189,12 +199,15 @@ and refuses to save until you fix or delete the corrupt file.
   UAC. **TSF** requires Administrator registration, a fixed DLL path, and
   selecting S-EV in Windows keyboard settings.
 - **Verification status:** the release x64 artifacts exist as valid x64 PE
-  files and the automated workspace tests, fmt and clippy checks pass. A live
-  follow-up check passed **Hook** Telex typing in ordinary and elevated Notepad
+  files and the automated workspace tests, fmt and clippy checks pass. Live
+  checks passed **Hook** Telex typing in ordinary and elevated Notepad
   (`tiếng`, `thường`, `hòa`, `thúy`, `khỏe`, `đ`), single Backspace
-  (`abc` → `ab`), and Ctrl+A pass-through. The remaining manual matrix
+  (`abc` → `ab`), and Ctrl+A pass-through. The engine fixes for repeated tone
+  keys and closed-syllable tone placement are covered by automated tests, and
+  **TSF** was verified in a real Win32 edit control (`ddoanj` → `đoạn`,
+  `sess` → `ses`, `session` → `sesion`, `hoaf` → `hòa`, `tieengs` → `tiếng`,
+  `thuowngf` → `thường`, `toans` → `toán`). The remaining manual matrix
   (Word, browser and search suggestions, VS Code IntelliSense, Windows Terminal,
-  excluded apps, TSF production typing/selection/composition, repeated
-  Backspace, and final TSF register/unregister cleanup) is still **not fully
-  verified**; see
+  Notepad TSF typing, excluded apps, repeated Backspace, and final TSF
+  register/unregister cleanup) is still **not fully verified**; see
   [`docs/limitations.md`](docs/limitations.md#remaining-manual-verification).
