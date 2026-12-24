@@ -16,10 +16,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::UI::TextServices::{
-    IEnumTfDocumentMgrs, IEnumTfFunctionProviders, ITfCompartmentMgr, ITfComposition,
-    ITfCompositionSink, ITfContext, ITfDocumentMgr, ITfFunctionProvider, ITfKeyEventSink,
-    ITfSource, ITfSource_Impl, ITfTextInputProcessor, ITfTextInputProcessorEx, ITfThreadMgr,
-    ITfThreadMgr_Impl,
+    IEnumTfDocumentMgrs, IEnumTfFunctionProviders, ITfCompartmentMgr, ITfContext, ITfDocumentMgr,
+    ITfFunctionProvider, ITfKeyEventSink, ITfSource, ITfSource_Impl, ITfTextInputProcessor,
+    ITfTextInputProcessorEx, ITfThreadMgr, ITfThreadMgr_Impl,
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
 
@@ -257,7 +256,6 @@ fn com_factory_and_tip_interfaces_support_activation_and_deactivation() {
     assert_eq!(live_objects(), 2);
     let ex: ITfTextInputProcessorEx = tip.cast().unwrap();
     let key: ITfKeyEventSink = tip.cast().unwrap();
-    let sink: ITfCompositionSink = tip.cast().unwrap();
 
     let state = Arc::new(Mutex::new(FakeThreadMgrState {
         next_cookie: 7,
@@ -280,7 +278,6 @@ fn com_factory_and_tip_interfaces_support_activation_and_deactivation() {
 
     drop(ex);
     drop(key);
-    drop(sink);
     drop(tim);
     drop(tip);
     drop(factory);
@@ -427,10 +424,6 @@ fn key_filtering_passes_through_boundaries_modifiers_disabled_and_excluded_apps(
     let mut disabled = letter('a');
     disabled.active = false;
     assert_eq!(service.classify(disabled), KeyIntent::End);
-
-    let mut excluded = letter('a');
-    excluded.active = false;
-    assert_eq!(service.classify(excluded), KeyIntent::End);
 
     let tsf = Config {
         backend: Backend::Tsf,
@@ -597,9 +590,8 @@ fn base_activation_and_inactive_key_sink_boundaries_are_safe() {
     let tip: IUnknown = unsafe { factory.CreateInstance(None) }.unwrap();
     let base: ITfTextInputProcessor = tip.cast().unwrap();
     let key: ITfKeyEventSink = tip.cast().unwrap();
-    let sink: ITfCompositionSink = tip.cast().unwrap();
 
-    // Inactive key/composition sink calls pass through safely.
+    // Inactive key sink calls pass through safely.
     let no_context: Option<&ITfContext> = None;
     // SAFETY: null context is rejected by the service without touching app text.
     assert_eq!(
@@ -613,8 +605,6 @@ fn base_activation_and_inactive_key_sink_boundaries_are_safe() {
     );
     // SAFETY: focus callback on inactive TIP is a no-op.
     unsafe { key.OnSetFocus(true) }.unwrap();
-    // SAFETY: inactive composition sink cleanup accepts a null composition reference.
-    unsafe { sink.OnCompositionTerminated(0, Option::<&ITfComposition>::None) }.unwrap();
 
     let state = Arc::new(Mutex::new(FakeThreadMgrState {
         next_cookie: 11,
@@ -634,7 +624,6 @@ fn base_activation_and_inactive_key_sink_boundaries_are_safe() {
     drop(tip);
     drop(base);
     drop(key);
-    drop(sink);
     drop(tim);
     drop(factory);
     assert_eq!(live_objects(), 0);

@@ -1,15 +1,21 @@
 //! TSF text input processor, key sink, composition sink and platform-free state.
 
+//! Thread-affinity note: a TIP and this module's `Rc`-backed state are single-thread
+//! apartment objects. COM methods reject foreign-thread calls before touching state;
+//! callers must also follow COM rules and not release the server objects cross-thread.
+
+use std::cell::Cell;
+use std::fs;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use sev_config::{Backend, Config, is_excluded};
 use sev_core::WordBuffer;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_UNEXPECTED, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_UNEXPECTED, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -23,8 +29,8 @@ use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
     ITfEditSession, ITfEditSession_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfSource,
     ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfThreadMgr, TF_ANCHOR_END, TF_DEFAULT_SELECTION,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
+    ITfTextInputProcessorEx_Impl, ITfThreadMgr, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_DEFAULT_SELECTION, TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
@@ -219,12 +225,7 @@ pub fn process_basename(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn foreground_process_name() -> Option<String> {
-    // SAFETY: returns the current foreground window handle; no side effects.
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
-    }
+fn query_foreground_name(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     // SAFETY: `pid` is valid for writes; invalid windows yield pid 0.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -234,9 +235,9 @@ fn foreground_process_name() -> Option<String> {
     // SAFETY: opens a limited-query handle closed below.
     let process_count =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut path = vec![0u16; 32768];
+    let mut path = [0u16; 1024];
     let mut length = path.len() as u32;
-    // SAFETY: `path` holds `length` writable UTF-16 units.
+    // SAFETY: `path` is a stack buffer of `length` writable UTF-16 units.
     let result = unsafe {
         QueryFullProcessImageNameW(
             process_count,
@@ -251,6 +252,28 @@ fn foreground_process_name() -> Option<String> {
     Some(process_basename(&String::from_utf16_lossy(
         &path[..length as usize],
     )))
+}
+
+fn foreground_name_cached(shared: &Rc<Shared>) -> Option<String> {
+    // SAFETY: returns the current foreground window handle; no side effects.
+    let hwnd = unsafe { GetForegroundWindow() };
+    let key = hwnd.0 as isize;
+    if let Ok(meta) = shared.meta.lock() {
+        if let Some((cached_key, name)) = &meta.foreground {
+            if *cached_key == key {
+                return name.clone();
+            }
+        }
+    }
+    let name = if hwnd.0.is_null() {
+        None
+    } else {
+        query_foreground_name(hwnd)
+    };
+    if let Ok(mut meta) = shared.meta.lock() {
+        meta.foreground = Some((key, name.clone()));
+    }
+    name
 }
 
 fn current_thread() -> u32 {
@@ -269,21 +292,55 @@ enum Action {
     End,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PendingKey {
     vk: u32,
     intent: KeyIntent,
+    target: Option<ITfContext>,
+}
+
+struct ConfigCache {
+    path: Option<PathBuf>,
+    loaded: bool,
+    seen: Option<Vec<u8>>,
+    config: Config,
+}
+
+impl ConfigCache {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            loaded: false,
+            seen: None,
+            config: Config::default(),
+        }
+    }
+
+    /// Reloads when the file bytes change, so config edits apply without reactivation.
+    fn current(&mut self) -> Config {
+        let bytes = self.path.as_ref().and_then(|path| fs::read(path).ok());
+        if self.loaded && bytes == self.seen {
+            return self.config.clone();
+        }
+        self.loaded = true;
+        self.seen = bytes;
+        self.config = match &self.path {
+            Some(path) => sev_config::load(path).config,
+            None => Config::default(),
+        };
+        self.config.clone()
+    }
 }
 
 #[derive(Default)]
 struct Meta {
-    config: Config,
     tid: u32,
     last_context: Option<ITfContext>,
     composition: Option<ITfComposition>,
     key_cookie: Option<u32>,
     thread_mgr: Option<ITfThreadMgr>,
     pending: Option<PendingKey>,
+    foreground: Option<(isize, Option<String>)>,
 }
 
 struct Shared {
@@ -291,17 +348,25 @@ struct Shared {
     active: AtomicBool,
     service: Mutex<TextService>,
     meta: Mutex<Meta>,
+    config: Mutex<ConfigCache>,
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(config_path: Option<PathBuf>) -> Self {
         Self {
             owner_thread: current_thread(),
             active: AtomicBool::new(false),
             service: Mutex::new(TextService::default()),
             meta: Mutex::new(Meta::default()),
+            config: Mutex::new(ConfigCache::new(config_path)),
         }
     }
+}
+
+fn module_config_path() -> Option<PathBuf> {
+    module_path()
+        .ok()
+        .map(|path| sev_config::config_path(Path::new(&path)))
 }
 
 fn lock_service(shared: &Shared) -> Result<MutexGuard<'_, TextService>> {
@@ -326,14 +391,12 @@ fn guarded_bool(f: impl FnOnce() -> Result<BOOL>) -> Result<BOOL> {
     }
 }
 
-fn load_config() -> Config {
-    match module_path() {
-        Ok(path) => {
-            let config_path = sev_config::config_path(Path::new(&path));
-            sev_config::load(&config_path).config
-        }
-        Err(_) => Config::default(),
-    }
+fn current_config(shared: &Rc<Shared>) -> Result<Config> {
+    let mut cache = shared
+        .config
+        .lock()
+        .map_err(|_| windows::core::Error::from(E_FAIL))?;
+    Ok(cache.current())
 }
 
 fn blocked_owner(shared: &Rc<Shared>) -> bool {
@@ -419,23 +482,191 @@ fn translate_key(vk: u32, lparam: isize, context: Option<&ITfContext>) -> Option
         .and_then(|result| result.ok())
 }
 
-fn reset_owned(shared: &Rc<Shared>) -> Result<()> {
-    lock_service(shared)?.reset();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionOutcome {
+    Applied,
+    Passed,
+    Failed,
+}
+
+fn reset_local(shared: &Rc<Shared>) {
+    if let Ok(mut service) = shared.service.lock() {
+        service.reset();
+    }
+    if let Ok(mut meta) = shared.meta.lock() {
+        meta.pending = None;
+    }
+}
+
+fn end_composition_in_session(shared: &Rc<Shared>, ec: u32) -> Result<()> {
+    let composition = {
+        let mut meta = lock_meta(shared)?;
+        meta.composition.take()
+    };
+    let result = match composition {
+        Some(composition) => {
+            // SAFETY: ending our own live composition under this edit cookie.
+            unsafe { composition.EndComposition(ec) }
+        }
+        None => Ok(()),
+    };
+    if let Ok(mut service) = shared.service.lock() {
+        service.reset();
+    }
     let mut meta = lock_meta(shared)?;
     meta.pending = None;
     meta.composition = None;
+    result
+}
+
+fn fail_owned_composition(shared: &Rc<Shared>, ec: u32) {
+    let composition = shared
+        .meta
+        .lock()
+        .ok()
+        .and_then(|mut meta| meta.composition.take());
+    if let Some(composition) = composition {
+        // SAFETY: best-effort end of an owned composition in the current write session.
+        let _ = unsafe { composition.EndComposition(ec) };
+    }
+    if let Ok(mut service) = shared.service.lock() {
+        service.reset();
+    }
+    if let Ok(mut meta) = shared.meta.lock() {
+        meta.pending = None;
+        meta.composition = None;
+    }
+}
+
+fn end_owned_composition(shared: &Rc<Shared>, context: Option<&ITfContext>) -> Result<()> {
+    let has_composition = lock_meta(shared)?.composition.is_some();
+    if !has_composition {
+        reset_local(shared);
+        return Ok(());
+    }
+    let target = context.cloned().or_else(|| {
+        shared
+            .meta
+            .lock()
+            .ok()
+            .and_then(|meta| meta.last_context.clone())
+    });
+    if let Some(target) = target {
+        match request_action(shared, &target, Action::End) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                // Action::End already cleared local ownership when its edit session ran.
+                // If the outer request failed before DoEditSession, end the remaining
+                // composition directly as a best effort so it is not silently dropped.
+                let remaining = shared
+                    .meta
+                    .lock()
+                    .ok()
+                    .and_then(|mut meta| meta.composition.take());
+                if let Some(composition) = remaining {
+                    // SAFETY: no valid edit cookie is available on this fallback path.
+                    let _ = unsafe { composition.EndComposition(0) };
+                }
+                reset_local(shared);
+                return Err(error);
+            }
+        }
+    }
+    let composition = lock_meta(shared)?.composition.take();
+    if let Some(composition) = composition {
+        // SAFETY: best effort with no context available; local ownership is still cleared.
+        let _ = unsafe { composition.EndComposition(0) };
+    }
+    reset_local(shared);
     Ok(())
 }
 
-fn request_action(shared: &Rc<Shared>, context: &ITfContext, action: Action) -> Result<()> {
+fn request_action(
+    shared: &Rc<Shared>,
+    context: &ITfContext,
+    action: Action,
+) -> Result<ActionOutcome> {
+    let outcome = Rc::new(Cell::new(None));
     let session: ITfEditSession =
-        EditSession::new_object(shared.clone(), context.clone(), action).into();
+        EditSession::new_object(shared.clone(), context.clone(), action, outcome.clone()).into();
     let tid = lock_meta(shared)?.tid;
     // SAFETY: context and edit session are live; synchronous flags ensure
     // DoEditSession runs before RequestEditSession returns.
     let hr = unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) }?;
     hr.ok()?;
-    Ok(())
+    Ok(outcome.get().unwrap_or(ActionOutcome::Failed))
+}
+
+fn selection_matches_composition(
+    context: &ITfContext,
+    composition: &ITfComposition,
+    ec: u32,
+) -> Result<bool> {
+    // SAFETY: valid live composition; read its owned range.
+    let composition_range = unsafe { composition.GetRange() }?;
+    // SAFETY: clone so collapsing our copy does not move the composition range.
+    let expected = unsafe { composition_range.Clone() }?;
+    // SAFETY: edit cookie valid in this edit session.
+    unsafe { expected.Collapse(ec, TF_ANCHOR_END) }?;
+
+    let mut selection = TF_SELECTION {
+        range: ManuallyDrop::new(None),
+        style: Default::default(),
+    };
+    let mut fetched = 0u32;
+    // SAFETY: one selection slot is writable and fetched is a valid out pointer.
+    unsafe {
+        context.GetSelection(
+            ec,
+            TF_DEFAULT_SELECTION,
+            std::slice::from_mut(&mut selection),
+            &mut fetched as *mut u32,
+        )
+    }?;
+    if fetched == 0 {
+        return Ok(false);
+    }
+    // SAFETY: GetSelection returned one owned range in selection.range.
+    let selection_range = unsafe { ManuallyDrop::take(&mut selection.range) }.ok_or(E_FAIL)?;
+    let caret = selection_range;
+    // SAFETY: collapse the selection copy at the caret for comparison.
+    unsafe { caret.Collapse(ec, TF_ANCHOR_END) }?;
+    // SAFETY: both ranges belong to this context and edit session.
+    let same_start = unsafe { expected.IsEqualStart(ec, &caret, TF_ANCHOR_START) }?.as_bool();
+    let same_end = unsafe { expected.IsEqualEnd(ec, &caret, TF_ANCHOR_END) }?.as_bool();
+    Ok(same_start && same_end)
+}
+
+fn selection_still_owned(
+    shared: &Rc<Shared>,
+    context: &ITfContext,
+    ec: u32,
+    outcome: &Cell<Option<ActionOutcome>>,
+) -> Result<bool> {
+    let existing = lock_meta(shared)?.composition.clone();
+    let Some(composition) = existing else {
+        return Ok(true);
+    };
+    match selection_matches_composition(context, &composition, ec) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            let result = end_composition_in_session(shared, ec);
+            outcome.set(Some(if result.is_ok() {
+                ActionOutcome::Passed
+            } else {
+                ActionOutcome::Failed
+            }));
+            match result {
+                Ok(()) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => {
+            let _ = end_composition_in_session(shared, ec);
+            outcome.set(Some(ActionOutcome::Failed));
+            Err(error)
+        }
+    }
 }
 
 fn set_composition_text(
@@ -448,7 +679,7 @@ fn set_composition_text(
     if let Some(composition) = existing {
         // SAFETY: valid live composition; updates only S-EV's owned range.
         let range = unsafe { composition.GetRange() }?;
-        // SAFETY: `ec` is the active write edit cookie; range belongs to this context.
+        // SAFETY: ec is the active write edit cookie; range belongs to this context.
         unsafe { range.SetText(ec, 0, &utf16(text)) }?;
         return Ok(());
     }
@@ -458,7 +689,7 @@ fn set_composition_text(
         style: Default::default(),
     };
     let mut fetched = 0u32;
-    // SAFETY: one selection slot is writable and `fetched` is a valid out pointer.
+    // SAFETY: one selection slot is writable and fetched is a valid out pointer.
     unsafe {
         context.GetSelection(
             ec,
@@ -470,89 +701,128 @@ fn set_composition_text(
     if fetched == 0 {
         return Err(E_UNEXPECTED.into());
     }
-    // SAFETY: GetSelection returned one owned range in `selection.range`.
+    // SAFETY: GetSelection returned one owned range in selection.range.
     let range = unsafe { ManuallyDrop::take(&mut selection.range) }.ok_or(E_FAIL)?;
-    // SAFETY: collapse the cloned selection at the caret end.
+    // SAFETY: collapse the selection copy at the caret end.
     unsafe { range.Collapse(ec, TF_ANCHOR_END) }?;
     let manager: ITfContextComposition = context.cast()?;
     let sink: ITfCompositionSink = CompositionSink::new_object(shared.clone()).into();
     // SAFETY: manager and collapsed range are live; the sink stays referenced by TSF.
     let composition = unsafe { manager.StartComposition(ec, &range, &sink) }?;
-    {
+
+    // Record ownership immediately; if storage fails, end the newly started composition.
+    if let Err(error) = lock_meta(shared).map(|mut meta| {
+        meta.composition = Some(composition.clone());
+    }) {
+        // SAFETY: ownership was not stored, so end locally under this edit cookie.
+        let _ = unsafe { composition.EndComposition(ec) };
+        return Err(error);
+    }
+
+    let result = (|| -> Result<()> {
         // SAFETY: newly started composition belongs to this context and edit cookie.
         let composition_range = unsafe { composition.GetRange() }?;
         // SAFETY: replacing the empty S-EV composition text only.
         unsafe { composition_range.SetText(ec, 0, &utf16(text)) }?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // Never drop a host composition un-ended after StartComposition succeeded.
+        let owned = shared
+            .meta
+            .lock()
+            .ok()
+            .and_then(|mut meta| meta.composition.take());
+        let composition = owned.unwrap_or(composition);
+        // SAFETY: end the composition started above under this edit cookie.
+        let _ = unsafe { composition.EndComposition(ec) };
+        return Err(error);
     }
-    lock_meta(shared)?.composition = Some(composition);
     Ok(())
 }
 
-fn apply_action(shared: &Rc<Shared>, context: &ITfContext, action: Action, ec: u32) -> Result<()> {
+fn apply_action(
+    shared: &Rc<Shared>,
+    context: &ITfContext,
+    action: Action,
+    ec: u32,
+    outcome: &Cell<Option<ActionOutcome>>,
+) -> Result<()> {
     match action {
         Action::End => {
-            {
-                let mut service = lock_service(shared)?;
-                service.reset();
-            }
-            let composition = {
-                let mut meta = lock_meta(shared)?;
-                meta.pending = None;
-                meta.composition.take()
-            };
-            if let Some(composition) = composition {
-                // SAFETY: ending our own live composition under the write edit cookie.
-                unsafe { composition.EndComposition(ec) }?;
-            }
-            Ok(())
+            let result = end_composition_in_session(shared, ec);
+            outcome.set(Some(if result.is_ok() {
+                ActionOutcome::Passed
+            } else {
+                ActionOutcome::Failed
+            }));
+            result
         }
         Action::Letter(c) => {
+            if !selection_still_owned(shared, context, ec, outcome)? {
+                return Ok(());
+            }
             let desired = {
                 let mut service = lock_service(shared)?;
                 match service.begin_letter(c) {
-                    Some(desired) => desired,
+                    Some(desired) => Some(desired),
                     None => {
                         service.abort();
-                        return Ok(());
+                        None
                     }
                 }
             };
+            let Some(desired) = desired else {
+                outcome.set(Some(ActionOutcome::Passed));
+                return Ok(());
+            };
             if let Err(error) = set_composition_text(shared, context, ec, &desired) {
-                if let Ok(mut service) = shared.service.lock() {
-                    service.abort();
-                }
+                fail_owned_composition(shared, ec);
+                outcome.set(Some(ActionOutcome::Failed));
                 return Err(error);
             }
+            outcome.set(Some(ActionOutcome::Applied));
             Ok(())
         }
         Action::Backspace => {
+            if !selection_still_owned(shared, context, ec, outcome)? {
+                return Ok(());
+            }
             let desired = {
                 let mut service = lock_service(shared)?;
                 match service.begin_backspace() {
-                    Some(desired) => desired,
-                    None => return Ok(()),
+                    Some(desired) => Some(desired),
+                    None => {
+                        service.abort();
+                        None
+                    }
                 }
             };
+            let Some(desired) = desired else {
+                outcome.set(Some(ActionOutcome::Passed));
+                return Ok(());
+            };
             if desired.is_empty() {
-                let composition = {
-                    let mut meta = lock_meta(shared)?;
-                    meta.pending = None;
-                    meta.composition.take()
-                };
-                if let Some(composition) = composition {
-                    // SAFETY: ending our own empty composition under this edit cookie.
-                    unsafe { composition.EndComposition(ec) }?;
-                }
-                Ok(())
-            } else {
-                if let Err(error) = set_composition_text(shared, context, ec, &desired) {
-                    if let Ok(mut service) = shared.service.lock() {
-                        service.abort();
-                    }
+                if let Err(error) = set_composition_text(shared, context, ec, "") {
+                    fail_owned_composition(shared, ec);
+                    outcome.set(Some(ActionOutcome::Failed));
                     return Err(error);
                 }
-                Ok(())
+                let result = end_composition_in_session(shared, ec);
+                outcome.set(Some(if result.is_ok() {
+                    ActionOutcome::Applied
+                } else {
+                    ActionOutcome::Failed
+                }));
+                return result;
             }
+            if let Err(error) = set_composition_text(shared, context, ec, &desired) {
+                fail_owned_composition(shared, ec);
+                outcome.set(Some(ActionOutcome::Failed));
+                return Err(error);
+            }
+            outcome.set(Some(ActionOutcome::Applied));
+            Ok(())
         }
     }
 }
@@ -566,74 +836,126 @@ fn key_test_down(
     if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
         return Ok(BOOL(0));
     }
-    let context = pic.cloned();
-    let (config, old_context) = {
-        let meta = lock_meta(shared)?;
-        (meta.config.clone(), meta.last_context.clone())
-    };
-    if let (Some(new_context), Some(old_context)) = (context.as_ref(), old_context.as_ref()) {
-        if !std::ptr::eq(
-            Interface::as_raw(new_context),
-            Interface::as_raw(old_context),
-        ) {
-            let _ = request_action(shared, old_context, Action::End);
-            let _ = reset_owned(shared);
-        }
-    }
+    let foreground = foreground_name_cached(shared);
+    key_test_down_resolved(
+        shared,
+        pic.as_ref(),
+        wparam.0 as u32,
+        lparam.0,
+        foreground.as_deref(),
+    )
+}
 
-    let active_now = config_allows(&config, foreground_process_name().as_deref());
-    if !active_now {
-        let has_composition = lock_service(shared)?.has_composition();
-        if has_composition {
-            if let Some(context) = context.as_ref() {
-                let _ = request_action(shared, context, Action::End);
-            }
-            let _ = reset_owned(shared);
-        } else {
-            lock_meta(shared)?.pending = None;
-        }
+fn key_test_down_resolved(
+    shared: &Rc<Shared>,
+    context: Option<&ITfContext>,
+    vk: u32,
+    lparam: isize,
+    foreground: Option<&str>,
+) -> Result<BOOL> {
+    if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
         return Ok(BOOL(0));
     }
-
-    let Some(context) = context else {
-        lock_meta(shared)?.pending = None;
-        return Ok(BOOL(0));
-    };
-    {
-        let mut meta = lock_meta(shared)?;
-        meta.last_context = Some(context.clone());
-        meta.pending = None;
-    }
-
-    let vk = wparam.0 as u32;
     let backspace = vk == VK_BACK.0 as u32;
     let (modifier_only, chord) = modifier_flags(vk);
     let translated = if modifier_only || chord || backspace {
         None
     } else {
-        translate_key(vk, lparam.0, Some(&context))
+        translate_key(vk, lparam, context)
     };
-    let intent = lock_service(shared)?.classify(KeyInput {
-        active: true,
-        chord,
+    key_test_phase(
+        shared,
+        context,
+        vk,
+        foreground,
         modifier_only,
+        chord,
         translated,
         backspace,
-    });
+    )
+}
+
+/// Pure test phase: decides and records pending work without performing any edit.
+#[allow(clippy::too_many_arguments)]
+fn key_test_phase(
+    shared: &Rc<Shared>,
+    context: Option<&ITfContext>,
+    vk: u32,
+    foreground: Option<&str>,
+    modifier_only: bool,
+    chord: bool,
+    translated: Option<char>,
+    backspace: bool,
+) -> Result<BOOL> {
+    if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
+        return Ok(BOOL(0));
+    }
+    let config = current_config(shared)?;
+    let active_now = config_allows(&config, foreground);
+    let context = context.cloned();
+    let old_context = lock_meta(shared)?.last_context.clone();
+    let context_changed = match (&context, &old_context) {
+        (Some(new), Some(old)) => !std::ptr::eq(Interface::as_raw(new), Interface::as_raw(old)),
+        (Some(_), None) => false,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    let has_composition = lock_service(shared)?.has_composition();
+    if context_changed && !has_composition {
+        reset_local(shared);
+    }
+    if !active_now && !has_composition {
+        reset_local(shared);
+    }
+    let target = if context_changed && has_composition {
+        old_context.or_else(|| context.clone())
+    } else {
+        context.clone()
+    };
+    let effective_translated = if !active_now || (context_changed && has_composition) {
+        None
+    } else {
+        translated
+    };
+    let intent = if modifier_only {
+        KeyIntent::Pass
+    } else if context_changed && has_composition {
+        KeyIntent::End
+    } else {
+        lock_service(shared)?.classify(KeyInput {
+            active: active_now,
+            chord,
+            modifier_only,
+            translated: effective_translated,
+            backspace,
+        })
+    };
+    let mut meta = lock_meta(shared)?;
+    if let Some(current) = context.as_ref() {
+        meta.last_context = Some(current.clone());
+    }
     match intent {
-        KeyIntent::Pass => Ok(BOOL(0)),
-        KeyIntent::End => {
-            let has_composition = lock_service(shared)?.has_composition();
-            if has_composition {
-                let _ = request_action(shared, &context, Action::End);
-            }
-            let _ = reset_owned(shared);
+        KeyIntent::Pass => {
+            meta.pending = None;
             Ok(BOOL(0))
         }
+        KeyIntent::End => {
+            if has_composition {
+                meta.pending = Some(PendingKey { vk, intent, target });
+                Ok(BOOL(1))
+            } else {
+                meta.pending = None;
+                Ok(BOOL(0))
+            }
+        }
         KeyIntent::Letter(_) | KeyIntent::Backspace => {
-            let mut meta = lock_meta(shared)?;
-            meta.pending = Some(PendingKey { vk, intent });
-            Ok(BOOL(1))
+            if context.is_none() {
+                meta.pending = None;
+                Ok(BOOL(0))
+            } else {
+                meta.pending = Some(PendingKey { vk, intent, target });
+                Ok(BOOL(1))
+            }
         }
     }
 }
@@ -647,43 +969,72 @@ fn key_down(
     if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
         return Ok(BOOL(0));
     }
-    let vk = wparam.0 as u32;
-    let pending = {
-        let mut meta = lock_meta(shared)?;
-        match meta.pending.take() {
-            Some(pending) if pending.vk == vk => Some(pending.intent),
-            _ => None,
-        }
-    };
-    let Some(intent) = pending else {
-        return Ok(BOOL(0));
-    };
-    let config = lock_meta(shared)?.config.clone();
-    if !config_allows(&config, foreground_process_name().as_deref()) {
-        if let Some(context) = pic
-            .cloned()
-            .or_else(|| lock_meta(shared).ok()?.last_context.clone())
-        {
-            let _ = request_action(shared, &context, Action::End);
-        }
-        let _ = reset_owned(shared);
+    let foreground = foreground_name_cached(shared);
+    key_down_with_foreground(shared, pic.as_ref(), wparam.0 as u32, foreground.as_deref())
+}
+
+/// Key phase: performs all composition edits/termination and reports whether the key
+/// was actually consumed. Boundary/reset keys end the composition and return FALSE.
+fn key_down_with_foreground(
+    shared: &Rc<Shared>,
+    context: Option<&ITfContext>,
+    vk: u32,
+    foreground: Option<&str>,
+) -> Result<BOOL> {
+    if blocked_owner(shared) || !shared.active.load(Ordering::SeqCst) {
+        lock_meta(shared)?.pending = None;
         return Ok(BOOL(0));
     }
-    let context = match pic
-        .cloned()
-        .or_else(|| lock_meta(shared).ok()?.last_context.clone())
-    {
-        Some(context) => context,
-        None => return Ok(BOOL(0)),
+    let pic = context.cloned();
+    let pending = {
+        let mut meta = lock_meta(shared)?;
+        if let Some(context) = pic.clone() {
+            meta.last_context = Some(context);
+        }
+        meta.pending.take()
     };
-    let action = match intent {
+    let Some(pending) = pending else {
+        return Ok(BOOL(0));
+    };
+    if pending.vk != vk {
+        return Ok(BOOL(0));
+    }
+    let config = current_config(shared)?;
+    let active_now = config_allows(&config, foreground);
+    let current_context = pic.clone().or_else(|| {
+        lock_meta(shared)
+            .ok()
+            .and_then(|meta| meta.last_context.clone())
+    });
+    if pending.intent == KeyIntent::End || !active_now {
+        let target = pending.target.or(current_context);
+        let _ = end_owned_composition(shared, target.as_ref());
+        return Ok(BOOL(0));
+    }
+    let target = pending.target.or(current_context);
+    let Some(context) = target else {
+        fail_owned_composition(shared, 0);
+        return Ok(BOOL(0));
+    };
+    let action = match pending.intent {
         KeyIntent::Letter(c) => Action::Letter(c),
         KeyIntent::Backspace => Action::Backspace,
         _ => return Ok(BOOL(0)),
     };
-    Ok(BOOL(match request_action(shared, &context, action) {
-        Ok(()) => 1,
-        Err(_) => 0,
+    let outcome = match request_action(shared, &context, action) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let has_composition = lock_meta(shared)?.composition.is_some();
+            if has_composition {
+                let _ = end_owned_composition(shared, Some(&context));
+            }
+            reset_local(shared);
+            ActionOutcome::Failed
+        }
+    };
+    Ok(BOOL(match outcome {
+        ActionOutcome::Applied => 1,
+        _ => 0,
     }))
 }
 
@@ -695,13 +1046,7 @@ fn key_set_focus(shared: &Rc<Shared>, _foreground: BOOL) -> Result<()> {
         return Ok(());
     }
     let context = lock_meta(shared)?.last_context.clone();
-    let has_composition = lock_service(shared)?.has_composition();
-    if has_composition {
-        if let Some(context) = context.as_ref() {
-            let _ = request_action(shared, context, Action::End);
-        }
-    }
-    reset_owned(shared)?;
+    end_owned_composition(shared, context.as_ref())?;
     Ok(())
 }
 
@@ -723,7 +1068,7 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
     if shared.active.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let config = load_config();
+    let _ = current_config(shared)?;
     let mut cookie = None;
     let mut thread_mgr = None;
     if let Some(tim) = ptim {
@@ -737,11 +1082,11 @@ fn activate_with(shared: &Rc<Shared>, ptim: Option<&ITfThreadMgr>, tid: u32) -> 
     }
     {
         let mut meta = lock_meta(shared)?;
-        meta.config = config;
         meta.tid = tid;
         meta.last_context = None;
         meta.composition = None;
         meta.pending = None;
+        meta.foreground = None;
         meta.key_cookie = cookie;
         meta.thread_mgr = thread_mgr;
     }
@@ -766,23 +1111,15 @@ fn deactivate(shared: &Rc<Shared>) -> Result<()> {
         }
     }
     let context = lock_meta(shared)?.last_context.clone();
-    let has_composition = lock_service(shared)?.has_composition();
-    if has_composition {
-        if let Some(context) = context.as_ref() {
-            let _ = request_action(shared, context, Action::End);
-        }
-    }
-    reset_owned(shared)?;
-    lock_meta(shared)?.last_context = None;
+    let _ = end_owned_composition(shared, context.as_ref());
+    let mut meta = lock_meta(shared)?;
+    meta.last_context = None;
+    meta.pending = None;
+    meta.foreground = None;
     Ok(())
 }
 
-#[implement(
-    ITfTextInputProcessor,
-    ITfTextInputProcessorEx,
-    ITfKeyEventSink,
-    ITfCompositionSink
-)]
+#[implement(ITfTextInputProcessor, ITfTextInputProcessorEx, ITfKeyEventSink)]
 pub(crate) struct Tip {
     shared: Rc<Shared>,
     _live: LiveGuard,
@@ -840,16 +1177,6 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
     }
     fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
         guarded_bool(|| Ok(BOOL(0)))
-    }
-}
-
-impl ITfCompositionSink_Impl for Tip_Impl {
-    fn OnCompositionTerminated(
-        &self,
-        _ecwrite: u32,
-        _pcomposition: Ref<ITfComposition>,
-    ) -> Result<()> {
-        guard_result(|| composition_terminated(&self.shared))
     }
 }
 
@@ -919,15 +1246,22 @@ struct EditSession {
     shared: Rc<Shared>,
     context: ITfContext,
     action: Action,
+    outcome: Rc<Cell<Option<ActionOutcome>>>,
     _live: LiveGuard,
 }
 
 impl EditSession {
-    fn new_object(shared: Rc<Shared>, context: ITfContext, action: Action) -> Self {
+    fn new_object(
+        shared: Rc<Shared>,
+        context: ITfContext,
+        action: Action,
+        outcome: Rc<Cell<Option<ActionOutcome>>>,
+    ) -> Self {
         Self {
             shared,
             context,
             action,
+            outcome,
             _live: LiveGuard::new(),
         }
     }
@@ -935,17 +1269,21 @@ impl EditSession {
 
 impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        guard_result(|| {
+        let result = guard_result(|| {
             if blocked_owner(&self.shared) {
                 return Err(E_UNEXPECTED.into());
             }
-            apply_action(&self.shared, &self.context, self.action, ec)
-        })
+            apply_action(&self.shared, &self.context, self.action, ec, &self.outcome)
+        });
+        if result.is_err() && self.outcome.get().is_none() {
+            self.outcome.set(Some(ActionOutcome::Failed));
+        }
+        result
     }
 }
 
 pub(crate) fn create_tip() -> IUnknown {
-    let shared = Rc::new(Shared::new());
+    let shared = Rc::new(Shared::new(module_config_path()));
     let tip: IUnknown = Tip::new_object(shared).into();
     tip
 }
@@ -953,6 +1291,545 @@ pub(crate) fn create_tip() -> IUnknown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, S_OK};
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::UI::TextServices::{
+        IEnumITfCompositionView, IEnumTfContextViews, IEnumTfProperties, ITfComposition_Impl,
+        ITfCompositionView, ITfContext_Impl, ITfContextComposition_Impl, ITfContextView,
+        ITfDocumentMgr, ITfProperty, ITfRange, ITfRange_Impl, ITfRangeBackup, ITfReadOnlyProperty,
+        TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_HALTCOND, TS_STATUS, TfAnchor, TfGravity, TfShiftDir,
+    };
+    use windows::core::{BOOL, HRESULT, PCWSTR};
+
+    #[derive(Clone, Copy, Default)]
+    struct RangeData {
+        start: usize,
+        end: usize,
+    }
+
+    #[derive(Default)]
+    struct FakeContextData {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+        composition_active: bool,
+        composition_range: Rc<RefCell<RangeData>>,
+        start_calls: usize,
+        end_calls: usize,
+        end_attempts: usize,
+        set_calls: usize,
+        selection_calls: usize,
+        request_calls: usize,
+        fail_start: bool,
+        fail_get_range: bool,
+        fail_set_text: bool,
+        fail_end: bool,
+        fail_selection: bool,
+        fail_request: bool,
+    }
+
+    thread_local! {
+        static RANGE_REGISTRY: RefCell<HashMap<usize, Rc<RefCell<RangeData>>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    fn raw_range(range: &ITfRange) -> usize {
+        Interface::as_raw(range) as usize
+    }
+
+    fn make_range(context: Rc<RefCell<FakeContextData>>, data: Rc<RefCell<RangeData>>) -> ITfRange {
+        let range: ITfRange = FakeRange {
+            context,
+            data: data.clone(),
+        }
+        .into();
+        let raw = raw_range(&range);
+        RANGE_REGISTRY.with(|registry| {
+            registry.borrow_mut().insert(raw, data);
+        });
+        range
+    }
+
+    fn lookup_range(range: &ITfRange) -> Option<Rc<RefCell<RangeData>>> {
+        let raw = raw_range(range);
+        RANGE_REGISTRY.with(|registry| registry.borrow().get(&raw).cloned())
+    }
+
+    #[implement(ITfRange)]
+    struct FakeRange {
+        context: Rc<RefCell<FakeContextData>>,
+        data: Rc<RefCell<RangeData>>,
+    }
+
+    impl ITfRange_Impl for FakeRange_Impl {
+        fn GetText(
+            &self,
+            _ec: u32,
+            _dwflags: u32,
+            _pchtext: windows::core::PWSTR,
+            _cchmax: u32,
+            _pcch: *mut u32,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn SetText(&self, _ec: u32, _dwflags: u32, pchtext: &PCWSTR, cch: i32) -> Result<()> {
+            let mut data = self.data.borrow_mut();
+            let mut context = self.context.borrow_mut();
+            context.set_calls += 1;
+            if context.fail_set_text {
+                return Err(E_FAIL.into());
+            }
+            let text = if pchtext.is_null() || cch <= 0 {
+                String::new()
+            } else {
+                // SAFETY: the caller supplies cch UTF-16 units at pchtext.
+                let units = unsafe { std::slice::from_raw_parts(pchtext.as_ptr(), cch as usize) };
+                String::from_utf16_lossy(units)
+            };
+            let mut chars: Vec<char> = context.text.chars().collect();
+            let start = data.start.min(chars.len());
+            let end = data.end.max(start).min(chars.len());
+            let new_chars: Vec<char> = text.chars().collect();
+            chars.splice(start..end, new_chars.iter().copied());
+            context.text = chars.into_iter().collect();
+            data.start = start;
+            data.end = start + new_chars.len();
+            if context.composition_active && Rc::ptr_eq(&self.data, &context.composition_range) {
+                context.selection_start = data.end;
+                context.selection_end = data.end;
+            }
+            Ok(())
+        }
+
+        fn GetFormattedText(&self, _ec: u32) -> Result<IDataObject> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetEmbedded(
+            &self,
+            _ec: u32,
+            _rguidservice: *const GUID,
+            _riid: *const GUID,
+        ) -> Result<IUnknown> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn InsertEmbedded(
+            &self,
+            _ec: u32,
+            _dwflags: u32,
+            _pdataobject: Ref<IDataObject>,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftStart(
+            &self,
+            _ec: u32,
+            _cchreq: i32,
+            _pcch: *mut i32,
+            _phalt: *const TF_HALTCOND,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftEnd(
+            &self,
+            _ec: u32,
+            _cchreq: i32,
+            _pcch: *mut i32,
+            _phalt: *const TF_HALTCOND,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftStartToRange(
+            &self,
+            _ec: u32,
+            _prange: Ref<ITfRange>,
+            _apos: TfAnchor,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftEndToRange(&self, _ec: u32, _prange: Ref<ITfRange>, _apos: TfAnchor) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftStartRegion(&self, _ec: u32, _dir: TfShiftDir) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftEndRegion(&self, _ec: u32, _dir: TfShiftDir) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn IsEmpty(&self, _ec: u32) -> Result<BOOL> {
+            let data = self.data.borrow();
+            Ok(BOOL((data.start >= data.end) as i32))
+        }
+
+        fn Collapse(&self, _ec: u32, apos: TfAnchor) -> Result<()> {
+            let mut data = self.data.borrow_mut();
+            let position = if apos == TF_ANCHOR_END {
+                data.end
+            } else {
+                data.start
+            };
+            data.start = position;
+            data.end = position;
+            Ok(())
+        }
+
+        fn IsEqualStart(&self, _ec: u32, pwith: Ref<ITfRange>, _apos: TfAnchor) -> Result<BOOL> {
+            let Some(other) = pwith.as_ref().and_then(lookup_range) else {
+                return Ok(BOOL(0));
+            };
+            let mine = *self.data.borrow();
+            let theirs = *other.borrow();
+            Ok(BOOL(
+                (mine.start == theirs.start && mine.end == theirs.end) as i32,
+            ))
+        }
+
+        fn IsEqualEnd(&self, _ec: u32, pwith: Ref<ITfRange>, _apos: TfAnchor) -> Result<BOOL> {
+            let Some(other) = pwith.as_ref().and_then(lookup_range) else {
+                return Ok(BOOL(0));
+            };
+            let mine = *self.data.borrow();
+            let theirs = *other.borrow();
+            Ok(BOOL(
+                (mine.start == theirs.start && mine.end == theirs.end) as i32,
+            ))
+        }
+
+        fn CompareStart(&self, _ec: u32, _pwith: Ref<ITfRange>, _apos: TfAnchor) -> Result<i32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn CompareEnd(&self, _ec: u32, _pwith: Ref<ITfRange>, _apos: TfAnchor) -> Result<i32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn AdjustForInsert(&self, _ec: u32, _cchinsert: u32) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetGravity(&self, _pgstart: *mut TfGravity, _pgend: *mut TfGravity) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn SetGravity(&self, _ec: u32, _gstart: TfGravity, _gend: TfGravity) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Clone(&self) -> Result<ITfRange> {
+            let copy = *self.data.borrow();
+            Ok(make_range(
+                self.context.clone(),
+                Rc::new(RefCell::new(copy)),
+            ))
+        }
+
+        fn GetContext(&self) -> Result<ITfContext> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[implement(ITfComposition)]
+    struct FakeComposition {
+        context: Rc<RefCell<FakeContextData>>,
+    }
+
+    impl ITfComposition_Impl for FakeComposition_Impl {
+        fn GetRange(&self) -> Result<ITfRange> {
+            let context = self.context.borrow();
+            if context.fail_get_range {
+                return Err(E_FAIL.into());
+            }
+            if !context.composition_active {
+                return Err(E_FAIL.into());
+            }
+            let data = context.composition_range.clone();
+            drop(context);
+            Ok(make_range(self.context.clone(), data))
+        }
+
+        fn ShiftStart(&self, _ecwrite: u32, _pnewstart: Ref<ITfRange>) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn ShiftEnd(&self, _ecwrite: u32, _pnewend: Ref<ITfRange>) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EndComposition(&self, _ecwrite: u32) -> Result<()> {
+            let mut context = self.context.borrow_mut();
+            context.end_attempts += 1;
+            if context.fail_end {
+                return Err(E_FAIL.into());
+            }
+            context.composition_active = false;
+            context.end_calls += 1;
+            Ok(())
+        }
+    }
+
+    #[implement(ITfContext, ITfContextComposition)]
+    struct FakeContext {
+        state: Rc<RefCell<FakeContextData>>,
+    }
+
+    impl ITfContext_Impl for FakeContext_Impl {
+        fn RequestEditSession(
+            &self,
+            _tid: u32,
+            pes: Ref<ITfEditSession>,
+            _dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+        ) -> Result<HRESULT> {
+            {
+                let mut state = self.state.borrow_mut();
+                state.request_calls += 1;
+                if state.fail_request {
+                    return Err(E_FAIL.into());
+                }
+            }
+            let Some(session) = pes.as_ref() else {
+                return Ok(E_POINTER);
+            };
+            // SAFETY: session is a live interface supplied by the caller.
+            match unsafe { session.DoEditSession(700) } {
+                Ok(()) => Ok(S_OK),
+                Err(error) => Ok(error.code()),
+            }
+        }
+
+        fn InWriteSession(&self, _tid: u32) -> Result<BOOL> {
+            Ok(BOOL(0))
+        }
+
+        fn GetSelection(
+            &self,
+            _ec: u32,
+            _ulindex: u32,
+            _ulcount: u32,
+            pselection: *mut TF_SELECTION,
+            pcfetched: *mut u32,
+        ) -> Result<()> {
+            let (start, end) = {
+                let mut state = self.state.borrow_mut();
+                state.selection_calls += 1;
+                if state.fail_selection {
+                    return Err(E_FAIL.into());
+                }
+                (state.selection_start, state.selection_end)
+            };
+            if pselection.is_null() || pcfetched.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let range = make_range(
+                self.state.clone(),
+                Rc::new(RefCell::new(RangeData { start, end })),
+            );
+            // SAFETY: caller provided writable selection/fetched pointers.
+            unsafe {
+                (*pselection).range = ManuallyDrop::new(Some(range));
+                (*pselection).style = Default::default();
+                *pcfetched = 1;
+            }
+            Ok(())
+        }
+
+        fn SetSelection(
+            &self,
+            _ec: u32,
+            _ulcount: u32,
+            _pselection: *const TF_SELECTION,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetStart(&self, _ec: u32) -> Result<ITfRange> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetEnd(&self, _ec: u32) -> Result<ITfRange> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetActiveView(&self) -> Result<ITfContextView> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EnumViews(&self) -> Result<IEnumTfContextViews> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetStatus(&self) -> Result<TS_STATUS> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetProperty(&self, _guidprop: *const GUID) -> Result<ITfProperty> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetAppProperty(&self, _guidprop: *const GUID) -> Result<ITfReadOnlyProperty> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn TrackProperties(
+            &self,
+            _prgprop: *const *const GUID,
+            _cprop: u32,
+            _prgappprop: *const *const GUID,
+            _cappprop: u32,
+        ) -> Result<ITfReadOnlyProperty> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EnumProperties(&self) -> Result<IEnumTfProperties> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn CreateRangeBackup(&self, _ec: u32, _prange: Ref<ITfRange>) -> Result<ITfRangeBackup> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl ITfContextComposition_Impl for FakeContext_Impl {
+        fn StartComposition(
+            &self,
+            _ecwrite: u32,
+            _pcompositionrange: Ref<ITfRange>,
+            _psink: Ref<ITfCompositionSink>,
+        ) -> Result<ITfComposition> {
+            let mut context = self.state.borrow_mut();
+            context.start_calls += 1;
+            if context.fail_start {
+                return Err(E_FAIL.into());
+            }
+            if context.composition_active {
+                return Err(E_FAIL.into());
+            }
+            let position = context.selection_end;
+            let range = Rc::new(RefCell::new(RangeData {
+                start: position,
+                end: position,
+            }));
+            context.composition_range = range;
+            context.composition_active = true;
+            drop(context);
+            let composition: ITfComposition = FakeComposition {
+                context: self.state.clone(),
+            }
+            .into();
+            Ok(composition)
+        }
+
+        fn EnumCompositions(&self) -> Result<IEnumITfCompositionView> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn FindComposition(
+            &self,
+            _ecread: u32,
+            _ptestrange: Ref<ITfRange>,
+        ) -> Result<IEnumITfCompositionView> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn TakeOwnership(
+            &self,
+            _ecwrite: u32,
+            _pcomposition: Ref<ITfCompositionView>,
+            _psink: Ref<ITfCompositionSink>,
+        ) -> Result<ITfComposition> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    fn new_context() -> (Rc<RefCell<FakeContextData>>, ITfContext) {
+        let state = Rc::new(RefCell::new(FakeContextData::default()));
+        let context: ITfContext = FakeContext {
+            state: state.clone(),
+        }
+        .into();
+        (state, context)
+    }
+
+    fn temp_config(config: &Config) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("sev-tsf-keyflow-{}-{}", std::process::id(), id));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sev.json");
+        sev_config::save(&path, config).unwrap();
+        path
+    }
+
+    fn tsf_config() -> Config {
+        Config {
+            backend: Backend::Tsf,
+            ..Default::default()
+        }
+    }
+
+    fn activated_shared(config_path: Option<PathBuf>) -> Rc<Shared> {
+        let shared = Rc::new(Shared::new(config_path));
+        activate_with(&shared, None, 9).unwrap();
+        shared
+    }
+
+    fn press(
+        shared: &Rc<Shared>,
+        context: &ITfContext,
+        vk: u32,
+        translated: Option<char>,
+        backspace: bool,
+        foreground: &str,
+    ) -> (BOOL, BOOL) {
+        let test = key_test_phase(
+            shared,
+            Some(context),
+            vk,
+            Some(foreground),
+            false,
+            false,
+            translated,
+            backspace,
+        )
+        .unwrap();
+        let down = if test.as_bool() {
+            key_down_with_foreground(shared, Some(context), vk, Some(foreground)).unwrap()
+        } else {
+            BOOL(0)
+        };
+        (test, down)
+    }
+
+    fn type_char(shared: &Rc<Shared>, context: &ITfContext, c: char, foreground: &str) -> BOOL {
+        let vk = (c.to_ascii_uppercase() as u32) | 0x40;
+        let (test, down) = press(shared, context, vk, Some(c), false, foreground);
+        assert!(test.as_bool(), "letter should be offered to OnKeyDown");
+        down
+    }
+
+    fn press_backspace(
+        shared: &Rc<Shared>,
+        context: &ITfContext,
+        foreground: &str,
+    ) -> (BOOL, BOOL) {
+        press(shared, context, VK_BACK.0 as u32, None, true, foreground)
+    }
 
     #[test]
     fn panic_guards_return_error_or_false_without_unwinding() {
@@ -965,9 +1842,290 @@ mod tests {
 
     #[test]
     fn blocked_owner_detects_other_threads() {
-        let mut shared = Shared::new();
+        let mut shared = Shared::new(None);
         shared.owner_thread = current_thread().wrapping_add(1);
-        let shared = std::rc::Rc::new(shared);
+        let shared = Rc::new(shared);
         assert!(blocked_owner(&shared));
+    }
+
+    #[test]
+    fn key_flow_reloads_config_without_reactivation() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        let fg = "notepad.exe";
+
+        assert!(type_char(&shared, &context, 'a', fg).as_bool());
+        assert_eq!(state.borrow().text, "a");
+        assert!(state.borrow().composition_active);
+        assert_eq!(state.borrow().end_calls, 0);
+
+        // Switch backend to Hook: next key ends owned composition and passes through.
+        let hook = Config {
+            backend: Backend::Hook,
+            ..Default::default()
+        };
+        sev_config::save(&config_path, &hook).unwrap();
+        let (test, down) = press(&shared, &context, 0x42, Some('b'), false, fg);
+        assert!(test.as_bool(), "active composition needs OnKeyDown to end");
+        assert!(!down.as_bool(), "key passes through after backend switch");
+        assert_eq!(state.borrow().text, "a");
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        // Switch back to Tsf: processing resumes without reactivation.
+        sev_config::save(&config_path, &tsf_config()).unwrap();
+        assert!(type_char(&shared, &context, 'c', fg).as_bool());
+        assert_eq!(state.borrow().text, "ac");
+        assert!(state.borrow().composition_active);
+        assert_eq!(lock_service(&shared).unwrap().shown(), "c");
+
+        // Disable in config: ends composition and passes through.
+        sev_config::save(
+            &config_path,
+            &Config {
+                enabled: false,
+                backend: Backend::Tsf,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (test, down) = press(&shared, &context, 0x44, Some('d'), false, fg);
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().text, "ac");
+        assert_eq!(state.borrow().end_calls, 2);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        // Exclusion change applies without reactivation.
+        sev_config::save(
+            &config_path,
+            &Config {
+                enabled: true,
+                backend: Backend::Tsf,
+                excluded_apps: vec!["notepad.exe".into()],
+                toggle_hotkey: None,
+            },
+        )
+        .unwrap();
+        let (test, down) = press(&shared, &context, 0x45, Some('e'), false, fg);
+        assert!(!test.as_bool());
+        assert!(!down.as_bool());
+        assert!(!state.borrow().composition_active);
+        assert_eq!(state.borrow().text, "ac");
+
+        // Non-excluded foreground still works with the reloaded config.
+        assert!(type_char(&shared, &context, 'f', "code.exe").as_bool());
+        assert_eq!(state.borrow().text, "acf");
+        assert!(state.borrow().composition_active);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_flow_ends_composition_when_selection_moves_outside() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        {
+            let mut state = state.borrow_mut();
+            state.text = "xyz".into();
+            state.selection_start = 3;
+            state.selection_end = 3;
+        }
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "xyza");
+        assert!(state.borrow().composition_active);
+
+        // Caret moved outside the owned composition (before it).
+        state.borrow_mut().selection_start = 1;
+        state.borrow_mut().selection_end = 1;
+        let (test, down) = press(&shared, &context, 0x42, Some('b'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool(), "stale composition key must pass through");
+        assert_eq!(state.borrow().text, "xyza");
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        // Subsequent key at a valid caret starts a fresh composition.
+        state.borrow_mut().selection_start = 4;
+        state.borrow_mut().selection_end = 4;
+        assert!(type_char(&shared, &context, 'c', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "xyzac");
+        assert!(state.borrow().composition_active);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_flow_backspace_after_selection_move_does_not_delete() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        state.borrow_mut().selection_start = 0;
+        state.borrow_mut().selection_end = 0;
+        let (test, down) = press_backspace(&shared, &context, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().text, "a");
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_flow_edits_through_context_and_backspace_fires_once() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        for c in "tieengs".chars() {
+            assert!(type_char(&shared, &context, c, "notepad.exe").as_bool());
+        }
+        assert_eq!(state.borrow().text, "tiếng");
+        assert_eq!(state.borrow().set_calls, 7);
+        assert!(state.borrow().composition_active);
+
+        let before = state.borrow().set_calls;
+        let (test, down) = press_backspace(&shared, &context, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(down.as_bool());
+        assert_eq!(state.borrow().set_calls, before + 1);
+        assert_eq!(state.borrow().text, sev_core::transform("tieeng"));
+
+        while state.borrow().composition_active {
+            let (test, down) = press_backspace(&shared, &context, "notepad.exe");
+            assert!(test.as_bool());
+            assert!(down.as_bool());
+        }
+        assert_eq!(state.borrow().end_calls, 1);
+        assert_eq!(state.borrow().text, "");
+        let before = state.borrow().set_calls;
+        let (test, down) = press_backspace(&shared, &context, "notepad.exe");
+        assert!(!test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().set_calls, before);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_flow_boundary_is_side_effect_free_until_key_down() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        for c in "hoaf".chars() {
+            assert!(type_char(&shared, &context, c, "notepad.exe").as_bool());
+        }
+        assert_eq!(state.borrow().text, "hòa");
+        let before_sets = state.borrow().set_calls;
+
+        let test = key_test_phase(
+            &shared,
+            Some(&context),
+            0x20,
+            Some("notepad.exe"),
+            false,
+            false,
+            Some(' '),
+            false,
+        )
+        .unwrap();
+        assert!(test.as_bool());
+        assert!(state.borrow().composition_active);
+        assert_eq!(state.borrow().end_calls, 0);
+        assert_eq!(state.borrow().set_calls, before_sets);
+
+        let down =
+            key_down_with_foreground(&shared, Some(&context), 0x20, Some("notepad.exe")).unwrap();
+        assert!(!down.as_bool(), "boundary key passes through after ending");
+        assert!(!state.borrow().composition_active);
+        assert_eq!(state.borrow().end_calls, 1);
+        assert_eq!(state.borrow().text, "hòa");
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        assert_eq!(lock_service(&shared).unwrap().shown(), "a");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn composition_failures_end_owned_composition_and_reset_state() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+
+        state.borrow_mut().fail_get_range = true;
+        let (test, down) = press(&shared, &context, 0x41, Some('a'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().start_calls, 1);
+        assert_eq!(state.borrow().end_attempts, 1);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+
+        state.borrow_mut().fail_get_range = false;
+        state.borrow_mut().fail_set_text = true;
+        let (test, down) = press(&shared, &context, 0x42, Some('b'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().start_calls, 2);
+        assert_eq!(state.borrow().end_attempts, 2);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "");
+
+        state.borrow_mut().fail_set_text = false;
+        assert!(type_char(&shared, &context, 'c', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "c");
+        assert!(state.borrow().composition_active);
+
+        state.borrow_mut().fail_set_text = true;
+        let (test, down) = press(&shared, &context, 0x44, Some('d'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().end_attempts, 3);
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "c");
+
+        state.borrow_mut().fail_set_text = false;
+        state.borrow_mut().fail_start = true;
+        let (test, down) = press(&shared, &context, 0x45, Some('e'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert!(!state.borrow().composition_active);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "c");
+
+        state.borrow_mut().fail_start = false;
+        assert!(type_char(&shared, &context, 'f', "notepad.exe").as_bool());
+        assert!(state.borrow().composition_active);
+        state.borrow_mut().fail_request = true;
+        let (test, down) = press(&shared, &context, 0x47, Some('g'), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert_eq!(state.borrow().text, "cf");
+        assert_eq!(state.borrow().end_attempts, 4);
+        assert!(!state.borrow().composition_active);
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn end_failure_still_attempts_end_and_clears_local_state() {
+        let config_path = temp_config(&tsf_config());
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        assert!(type_char(&shared, &context, 'a', "notepad.exe").as_bool());
+        state.borrow_mut().fail_end = true;
+        let (test, down) = press(&shared, &context, 0x20, Some(' '), false, "notepad.exe");
+        assert!(test.as_bool());
+        assert!(!down.as_bool());
+        assert_eq!(state.borrow().end_attempts, 1);
+        assert_eq!(state.borrow().end_calls, 0);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        assert!(lock_meta(&shared).unwrap().composition.is_none());
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
     }
 }

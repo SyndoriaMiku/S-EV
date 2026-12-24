@@ -425,17 +425,30 @@ fn register_with<S: RegistrationSystem>(
     })();
 
     if let Err(error) = result {
-        if category_attempted {
-            let _ = system.unregister_category();
+        let mut rollback_error = None;
+        {
+            let mut record = |result: TsfResult<()>| {
+                if let Err(error) = result {
+                    if rollback_error.is_none() {
+                        rollback_error = Some(error);
+                    }
+                }
+            };
+            if category_attempted {
+                record(system.unregister_category());
+            }
+            if profile_attempted {
+                record(system.unregister_profile());
+            }
+            if created_tip {
+                record(system.delete_hklm_tree(&plan.tip_key));
+            }
+            if created_clsid {
+                record(system.delete_hklm_tree(&plan.clsid_key));
+            }
         }
-        if profile_attempted {
-            let _ = system.unregister_profile();
-        }
-        if created_tip {
-            let _ = system.delete_hklm_tree(&plan.tip_key);
-        }
-        if created_clsid {
-            let _ = system.delete_hklm_tree(&plan.clsid_key);
+        if let Some(rollback_error) = rollback_error {
+            return Err(rollback_error);
         }
         return Err(error);
     }
@@ -539,9 +552,21 @@ mod tests {
         raced_in_on_create: Option<String>,
         calls: Vec<String>,
         fail: Option<&'static str>,
+        fail_rollback: Option<&'static str>,
     }
 
     impl FakeSystem {
+        fn check_rollback(&self, label: &str) -> TsfResult<()> {
+            if self.fail_rollback == Some(label) {
+                Err(TsfError {
+                    step: "RollbackFailure",
+                    hr: windows::core::HRESULT(0x8000_4005_u32 as i32),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
         fn check(&self, label: &str) -> TsfResult<()> {
             if self.fail == Some(label) {
                 Err(TsfError {
@@ -630,12 +655,14 @@ mod tests {
 
         fn unregister_profile(&mut self) -> TsfResult<()> {
             self.calls.push("unregister_profile".into());
-            self.check("unregister_profile")
+            self.check("unregister_profile")?;
+            self.check_rollback("unregister_profile")
         }
 
         fn unregister_category(&mut self) -> TsfResult<()> {
             self.calls.push("unregister_category".into());
-            self.check("unregister_category")
+            self.check("unregister_category")?;
+            self.check_rollback("unregister_category")
         }
     }
 
@@ -906,8 +933,44 @@ mod tests {
     }
 
     #[test]
-    fn profile_manager_clsid_is_available_for_com_registration() {
+    fn production_tip_identifiers_are_stable_and_distinct() {
         assert_eq!(LANGID_VI_VN, 0x042A);
         assert_eq!(TIP_DESCRIPTION, "S-EV");
+        assert_ne!(TIP_CLSID, TIP_PROFILE);
+        assert_eq!(
+            clsid_registry_subkey(),
+            r"Software\Classes\CLSID\{8f6c5e20-4e9a-4e7b-9f1c-3d2a1b7c9e01}"
+        );
+    }
+
+    #[test]
+    fn registration_surfaces_rollback_error_when_cleanup_fails() {
+        let mut system = FakeSystem {
+            fail: Some("register_category"),
+            fail_rollback: Some("unregister_profile"),
+            ..Default::default()
+        };
+        let err = register_with(&mut system, true, ABS_DLL).unwrap_err();
+        assert_eq!(err.step, "RollbackFailure");
+        assert!(
+            system
+                .calls
+                .iter()
+                .any(|call| call == "unregister_category")
+        );
+        assert!(system.calls.iter().any(|call| call == "unregister_profile"));
+        assert!(
+            system
+                .calls
+                .iter()
+                .any(|call| call.starts_with("delete_tip:"))
+        );
+        assert!(
+            system
+                .calls
+                .iter()
+                .any(|call| call.starts_with("delete_clsid:"))
+        );
+        assert!(system.keys.is_empty());
     }
 }
