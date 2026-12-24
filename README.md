@@ -1,1 +1,134 @@
 # S-EV
+
+S-EV is a Vietnamese simple-Telex input method for Windows 10/11 x64. It offers
+two input backends, **Hook** and **TSF**, a tray icon with Vietnamese/English
+state, per-application exclusions, an optional toggle hotkey, and portable
+configuration stored in `sev.json` beside `sev-tray.exe`.
+
+## Features
+
+- **Simple Telex** (`Telex đơn giản`): `tieengs` -> `tiếng`,
+  `thuowngf` -> `thường`, `hoaf` -> `hòa`. A standalone `w` stays `w`;
+  `aw`/`ow`/`uw` form `ă`/`ơ`/`ư`, and `uow` forms `ươ`.
+- **Old-style tone placement**: `hòa`, `thúy`, `khỏe`; closed syllables place
+  the tone on the last vowel (`đoạn`, `toán`, `hoàng`, `thủy`).
+- **Repeated tone key cancels the tone and types the key literally**:
+  `sé` + `s` -> `ses`, then `session` -> `sesion`.
+- **Accurate Backspace** removes one logical character, including Vietnamese
+  characters produced by S-EV.
+- **Two backends**:
+  - **Hook** - portable, no installation, captures input at the system level.
+  - **TSF** - Windows Text Services Framework text service DLL, integrated into
+    Windows keyboard layouts through machine-wide registration.
+  - Only one backend runs at a time.
+- **Tray icon** shows **V** (orange) when Vietnamese input is enabled and **E**
+  (blue) when disabled.
+  - Single left-click toggles E/V immediately.
+  - Double left-click opens the full settings window.
+  - Right-click opens a compact, borderless popup panel (no taskbar button or
+    Alt-Tab entry) with V/E, Hook/TSF, shortcuts to settings sections, and
+    Cài đặt / Quản trị / Thoát. It closes when clicking outside or pressing Esc.
+- **Dark settings window** with a top control strip (**Bật / Tắt**, **Bảng mã**
+  Unicode, **Kiểu gõ**, **Cơ chế**), sidebar sections **Gõ tiếng Việt**,
+  **Phím tắt**, **Ứng dụng**, **Hệ thống**, **Thông tin**, and **Lưu cài đặt**.
+- **Per-application exclusions**: excluded `.exe` apps receive all keys
+  unchanged. Add apps by typing an executable name, by pressing and dragging
+  **Kéo chọn cửa sổ** onto a window, or by a one-time import from a
+  `setting.tree` exclusion file.
+- **Toggle hotkey**: choose `Ctrl` / `Shift` / `Alt` / `Win` with a letter,
+  digit, or function key. A hotkey already used by another program is rejected
+  and the previous registration is restored when possible.
+- **Start with Windows**: optional hidden tray startup; writes a per-user
+  `Run` entry with `--silent`.
+- **Portable configuration**: `sev.json` lives beside `sev-tray.exe`; saves
+  keep the previous file as `sev.json.bak`.
+- **Built-in update**: **Thông tin** shows the version and a **Cập nhật phiên
+  bản** button that checks the latest GitHub Release, downloads its portable
+  zip, and replaces the local `sev-tray.exe` and `sev_tsf.dll`.
+
+## Files
+
+- `sev-tray.exe` - tray icon, settings window, global hotkey, Hook backend, and
+  update helper.
+- `sev_tsf.dll` - x64 TSF text service DLL, needed for TSF mode.
+- `sev.json` - created beside `sev-tray.exe` when settings are saved.
+
+Keep `sev-tray.exe`, `sev_tsf.dll`, and `sev.json` in the same folder. The tray
+reads the one beside `sev-tray.exe`; TSF also reads the `sev.json` beside the
+loaded DLL.
+
+## Portable Hook mode
+
+1. Put `sev-tray.exe` in any folder writable by the current user.
+2. Run `sev-tray.exe`; defaults are Vietnamese enabled, backend `hook`, no
+   exclusions, and no toggle hotkey.
+3. Type in the target app using simple Telex. Closing the settings window hides
+   it to the tray; use **Thoát** in the right-click panel to exit.
+4. Only one tray instance runs per Windows session.
+
+Hook processes keys only when the foreground app's keyboard layout primary
+language is English or Vietnamese. Other layouts pass keys through and reset
+the current word. Ctrl/Alt/Win shortcuts are never swallowed, and mouse clicks
+end the current word.
+
+## TSF mode
+
+TSF registration is machine-wide and requires Administrator rights. It is not
+portable after registration: Windows stores the absolute path of `sev_tsf.dll`
+in `HKLM\Software\Classes\CLSID\{8f6c5e20-4e9a-4e7b-9f1c-3d2a1b7c9e01}\InprocServer32`,
+so do not move the DLL while it is registered.
+
+1. Copy `sev-tray.exe` and `sev_tsf.dll` into a permanent writable folder.
+2. In **Hệ thống**, click **Đăng ký TSF (Quản trị)** and approve the UAC
+   prompt. Alternatively, from an elevated prompt run
+   `C:\Windows\System32\regsvr32.exe "C:\path\to\sev_tsf.dll"`.
+3. In Windows **Settings > Time & language > Language & region > Keyboards**,
+   add **S-EV Vietnamese** under **English (United States)** if needed, then
+   select it with `Win+Space` or the taskbar.
+4. Select backend **TSF**, keep **Bật gõ tiếng Việt** enabled, and click
+   **Lưu cài đặt**. TSF processes reload `sev.json` when settings change.
+5. To remove TSF, exit the tray, click **Gỡ đăng ký TSF (Quản trị)** (or run
+   `regsvr32.exe /u "C:\path\to\sev_tsf.dll"` elevated), then remove **S-EV
+   Vietnamese** from Windows keyboard settings if it remains listed.
+
+## Elevation and Administrator apps
+
+- Hook running normally cannot inject input into elevated windows; those apps
+  receive keys unchanged.
+- With backend **Hook**, **Khởi động lại bằng quyền Administrator** in
+  **Hệ thống** relaunches the tray elevated through UAC. Before the prompt the
+  tray stops Hook and unregisters its hotkey; if UAC is cancelled, the ordinary
+  tray restores its services.
+- TSF loads inside the target process, so elevated apps use S-EV without a
+  separate UAC prompt for each typing session.
+
+## Settings
+
+- **Gõ tiếng Việt** - master on/off switch (also toggled by tray single-click,
+  the compact panel V/E control, and the optional hotkey) and current
+  backend/hotkey status.
+- **Phím tắt** - E/V toggle hotkey editor.
+- **Ứng dụng** - exclusion list with manual entry, window drag picker, and
+  one-time `setting.tree` import.
+- **Hệ thống** - start with Windows, TSF registration/unregistration, open
+  Windows keyboard settings, and restart Hook tray as Administrator.
+- **Thông tin** - software name, version, and GitHub Release update.
+
+## Configuration
+
+```json
+{
+  "enabled": true,
+  "backend": "hook",
+  "excluded_apps": ["code.exe", "devenv.exe"],
+  "toggle_hotkey": null,
+  "start_with_windows": false
+}
+```
+
+`toggle_hotkey` is `null` when unset; an empty string is also accepted and saved
+as `null`. If `sev.json` is missing, defaults are used. Saves write a temporary
+file, keep the previous file as `sev.json.bak`, and replace `sev.json`
+atomically. Corrupt configuration is left untouched and defaults are used with a
+warning until fixed or deleted.
+
