@@ -1761,7 +1761,10 @@ impl TrayApp {
                                         !picking,
                                         secondary_button("Kéo chọn cửa sổ"),
                                     );
-                                    if pick_button.is_pointer_button_down_on() && !picking {
+                                    if (pick_button.is_pointer_button_down_on()
+                                        || pick_button.clicked())
+                                        && !picking
+                                    {
                                         start_picker = true;
                                     }
                                     let evkey_button =
