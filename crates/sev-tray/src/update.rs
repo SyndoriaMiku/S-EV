@@ -6,6 +6,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
@@ -25,6 +27,170 @@ pub enum UpdateOutcome {
     UpToDate(String),
     Restarting,
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperResult {
+    Success {
+        version: String,
+    },
+    Failed {
+        version: String,
+        message: String,
+        recovery_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Deserialize)]
+struct RawHelperResult {
+    ok: bool,
+    version: String,
+    #[serde(default)]
+    message: String,
+    recovery_dir: Option<PathBuf>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn verify_digest(bytes: &[u8], digest: Option<&str>) -> Result<(), String> {
+    let digest = digest
+        .ok_or_else(|| "GitHub release không cung cấp SHA-256 cho gói cập nhật.".to_owned())?;
+    let expected = digest
+        .strip_prefix("sha256:")
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "SHA-256 của gói cập nhật không hợp lệ.".to_owned())?;
+    if sha256_hex(bytes).eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err("SHA-256 của gói cập nhật không khớp; đã hủy cập nhật.".to_owned())
+    }
+}
+
+fn parse_helper_result(text: &str) -> Result<HelperResult, String> {
+    let raw: RawHelperResult = serde_json::from_str(text)
+        .map_err(|error| format!("Kết quả cập nhật không hợp lệ: {error}"))?;
+    if raw.ok {
+        Ok(HelperResult::Success {
+            version: raw.version,
+        })
+    } else {
+        Ok(HelperResult::Failed {
+            version: raw.version,
+            message: raw.message,
+            recovery_dir: raw.recovery_dir,
+        })
+    }
+}
+
+fn result_path(exe: &Path) -> PathBuf {
+    let install = exe.as_os_str().to_string_lossy();
+    std::env::temp_dir().join(format!(
+        "sev-update-{}.result",
+        sha256_hex(install.as_bytes())
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplacementPlan {
+    version: String,
+    source_dir: PathBuf,
+    destination_dir: PathBuf,
+    backup_dir: PathBuf,
+    result_file: PathBuf,
+    exe_sha256: String,
+    dll_sha256: String,
+}
+
+fn replacement_plan(
+    source_dir: &Path,
+    destination_dir: &Path,
+    version: &str,
+) -> Result<ReplacementPlan, String> {
+    let exe = source_dir.join("sev-tray.exe");
+    let dll = source_dir.join("sev_tsf.dll");
+    let hash_file = |path: &Path| -> Result<String, String> {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("Thiếu file cập nhật {}: {error}", path.display()))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(format!(
+                "File cập nhật rỗng hoặc không hợp lệ: {}",
+                path.display()
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("Không đọc được file cập nhật {}: {error}", path.display()))?;
+        Ok(sha256_hex(&bytes))
+    };
+    let exe_sha256 = hash_file(&exe)?;
+    let dll_sha256 = hash_file(&dll)?;
+    let backup_dir = source_dir
+        .parent()
+        .ok_or_else(|| "Thiếu thư mục tạm cập nhật.".to_owned())?
+        .join("backup");
+    let result_file = result_path(&destination_dir.join("sev-tray.exe"));
+    Ok(ReplacementPlan {
+        version: version.to_owned(),
+        source_dir: source_dir.to_path_buf(),
+        destination_dir: destination_dir.to_path_buf(),
+        backup_dir,
+        result_file,
+        exe_sha256,
+        dll_sha256,
+    })
+}
+
+fn helper_args(plan: &ReplacementPlan, process_id: u32) -> Vec<std::ffi::OsString> {
+    [
+        ("-ProcessId", process_id.to_string()),
+        ("-Source", plan.source_dir.display().to_string()),
+        ("-Dest", plan.destination_dir.display().to_string()),
+        ("-Backup", plan.backup_dir.display().to_string()),
+        ("-Result", plan.result_file.display().to_string()),
+        ("-Version", plan.version.clone()),
+        ("-ExeHash", plan.exe_sha256.clone()),
+        ("-DllHash", plan.dll_sha256.clone()),
+    ]
+    .into_iter()
+    .flat_map(|(name, value)| [name.into(), value.into()])
+    .collect()
+}
+
+/// Reads and removes one detached update-helper result for this installation.
+pub fn take_result(exe: &Path) -> Result<Option<HelperResult>, String> {
+    let path = result_path(exe);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Không đọc được kết quả cập nhật: {error}")),
+    };
+    let result = parse_helper_result(&text);
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("Không xóa được kết quả cập nhật: {error}"))?;
+    result.map(Some)
+}
+
+pub fn result_notice(result: &HelperResult) -> (String, bool) {
+    match result {
+        HelperResult::Success { version } => {
+            (format!("Đã cập nhật thành công lên {version}."), false)
+        }
+        HelperResult::Failed {
+            version,
+            message,
+            recovery_dir,
+        } => {
+            let recovery = recovery_dir
+                .as_ref()
+                .map(|path| format!(" Thư mục khôi phục: {}", path.display()))
+                .unwrap_or_default();
+            (
+                format!("Cập nhật lên {version} thất bại: {message}.{recovery}"),
+                true,
+            )
+        }
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -155,7 +321,7 @@ fn is_newer(remote: &str, current: &str) -> Option<bool> {
     Some(remote_parts > current_parts)
 }
 
-fn select_asset(release: &serde_json::Value) -> Option<(String, String)> {
+fn select_asset(release: &serde_json::Value) -> Option<(String, String, Option<String>)> {
     let assets = release.get("assets")?.as_array()?;
     let mut fallback = None;
     for asset in assets {
@@ -164,11 +330,15 @@ fn select_asset(release: &serde_json::Value) -> Option<(String, String)> {
         if !name.to_ascii_lowercase().ends_with(".zip") {
             continue;
         }
+        let digest = asset
+            .get("digest")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         if name.to_ascii_lowercase().contains("portable") {
-            return Some((name.to_owned(), url.to_owned()));
+            return Some((name.to_owned(), url.to_owned(), digest));
         }
         if fallback.is_none() {
-            fallback = Some((name.to_owned(), url.to_owned()));
+            fallback = Some((name.to_owned(), url.to_owned(), digest));
         }
     }
     fallback
@@ -225,36 +395,70 @@ fn extract_zip(zip: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_helper(source: &Path, destination: &Path) -> Result<(), String> {
-    let dir = source
-        .parent()
-        .ok_or_else(|| "Thiếu thư mục tạm cập nhật.".to_owned())?;
-    let script_path = dir.join("apply-update.ps1");
-    let script = r#"param([int]$ProcessId,[string]$Source,[string]$Dest)
-for ($i = 0; $i -lt 100; $i++) {
-  if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { break }
+fn spawn_helper(plan: &ReplacementPlan) -> Result<(), String> {
+    let script_path = plan.source_dir.join("apply-update.ps1");
+    let script = r#"param([int]$ProcessId,[string]$Source,[string]$Dest,[string]$Backup,[string]$Result,[string]$Version,[string]$ExeHash,[string]$DllHash)
+$ErrorActionPreference = 'Stop'
+function Write-Result([bool]$Ok,[string]$Message,[string]$RecoveryDir) {
+  $obj = @{ ok=$Ok; version=$Version; message=$Message; recovery_dir=$RecoveryDir }
+  $tmp = "$Result.tmp"
+  $json = $obj | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $tmp -Destination $Result -Force -ErrorAction Stop
+}
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline -and (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
   Start-Sleep -Milliseconds 200
 }
-Start-Sleep -Milliseconds 300
+if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
+  Write-Result $false 'Tray process did not exit within 60 seconds.' $null
+  exit 1
+}
 $newExe = Join-Path $Source 'sev-tray.exe'
-$dstExe = Join-Path $Dest 'sev-tray.exe'
-if (Test-Path -LiteralPath $newExe) {
-  try { Copy-Item -LiteralPath $newExe -Destination $dstExe -Force -ErrorAction Stop } catch {}
-}
 $newDll = Join-Path $Source 'sev_tsf.dll'
+$dstExe = Join-Path $Dest 'sev-tray.exe'
 $dstDll = Join-Path $Dest 'sev_tsf.dll'
-if (Test-Path -LiteralPath $newDll) {
-  try {
-    Copy-Item -LiteralPath $newDll -Destination $dstDll -Force -ErrorAction Stop
-  } catch {
-    try {
-      Move-Item -LiteralPath $dstDll -Destination "$dstDll.old" -Force -ErrorAction Stop
-      Copy-Item -LiteralPath $newDll -Destination $dstDll -Force -ErrorAction Stop
-    } catch {}
+$backupExe = Join-Path $Backup 'sev-tray.exe'
+$backupDll = Join-Path $Backup 'sev_tsf.dll'
+$tmpExe = Join-Path $Dest '.sev-tray.exe.update.tmp'
+$tmpDll = Join-Path $Dest '.sev_tsf.dll.update.tmp'
+$rollbackErrors = @()
+try {
+  if (-not (Test-Path -LiteralPath $dstExe) -or -not (Test-Path -LiteralPath $dstDll)) { throw 'Installed EXE or DLL is missing.' }
+  if (-not (Test-Path -LiteralPath $newExe) -or -not (Test-Path -LiteralPath $newDll)) { throw 'Staged EXE or DLL is missing.' }
+  New-Item -ItemType Directory -Force -Path $Backup | Out-Null
+  Copy-Item -LiteralPath $dstExe -Destination $backupExe -Force -ErrorAction Stop
+  Copy-Item -LiteralPath $dstDll -Destination $backupDll -Force -ErrorAction Stop
+  Copy-Item -LiteralPath $newExe -Destination $tmpExe -Force -ErrorAction Stop
+  Copy-Item -LiteralPath $newDll -Destination $tmpDll -Force -ErrorAction Stop
+  if ((Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExeHash.ToLowerInvariant()) { throw 'Staged EXE hash mismatch.' }
+  if ((Get-FileHash -LiteralPath $tmpDll -Algorithm SHA256).Hash.ToLowerInvariant() -ne $DllHash.ToLowerInvariant()) { throw 'Staged DLL hash mismatch.' }
+  Move-Item -LiteralPath $tmpExe -Destination $dstExe -Force -ErrorAction Stop
+  Move-Item -LiteralPath $tmpDll -Destination $dstDll -Force -ErrorAction Stop
+  if ((Get-FileHash -LiteralPath $dstExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExeHash.ToLowerInvariant()) { throw 'Installed EXE verification failed.' }
+  if ((Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash.ToLowerInvariant() -ne $DllHash.ToLowerInvariant()) { throw 'Installed DLL verification failed.' }
+  Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null
+  Write-Result $true '' $null
+  Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue
+  exit 0
+} catch {
+  $failure = $_.Exception.Message
+  Remove-Item -LiteralPath $tmpExe,$tmpDll -Force -ErrorAction SilentlyContinue
+  foreach ($pair in @(@($backupExe,$dstExe), @($backupDll,$dstDll))) {
+    if (Test-Path -LiteralPath $pair[0]) {
+      try { Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force -ErrorAction Stop }
+      catch { $rollbackErrors += $_.Exception.Message }
+    }
   }
-}
-if (Test-Path -LiteralPath $dstExe) {
-  Start-Process -FilePath $dstExe -WorkingDirectory $Dest
+  if ($rollbackErrors.Count -eq 0) {
+    try { Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null }
+    catch { $rollbackErrors += "Could not relaunch restored tray: $($_.Exception.Message)" }
+  }
+  $recovery = if ($rollbackErrors.Count -gt 0) { $Backup } else { $null }
+  $message = if ($rollbackErrors.Count -gt 0) { "$failure Rollback/relaunch failed: $($rollbackErrors -join '; ')" } else { $failure }
+  try { Write-Result $false $message $recovery } catch {}
+  if ($rollbackErrors.Count -eq 0) { Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue }
+  exit 1
 }
 "#;
     std::fs::write(&script_path, script)
@@ -269,13 +473,8 @@ if (Test-Path -LiteralPath $dstExe) {
             "Hidden",
             "-File",
             script_path.to_string_lossy().as_ref(),
-            "-ProcessId",
-            &std::process::id().to_string(),
-            "-Source",
-            source.to_string_lossy().as_ref(),
-            "-Dest",
-            destination.to_string_lossy().as_ref(),
         ])
+        .args(helper_args(plan, std::process::id()))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| format!("Không chạy được trình cập nhật: {err}"))?;
@@ -295,9 +494,10 @@ fn update(current_version: &str, exe: &Path) -> Result<UpdateOutcome, String> {
         Some(true) => {}
         None => return Err(format!("Không so sánh được phiên bản {tag}.")),
     }
-    let (asset_name, url) = select_asset(&release)
+    let (asset_name, url, digest) = select_asset(&release)
         .ok_or_else(|| "Bản phát hành mới không có file zip portable.".to_owned())?;
     let bytes = http_get(&url)?;
+    verify_digest(&bytes, digest.as_deref())?;
     let temp = std::env::temp_dir().join(format!("sev-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp).map_err(|err| format!("Không tạo được thư mục tạm: {err}"))?;
@@ -313,7 +513,8 @@ fn update(current_version: &str, exe: &Path) -> Result<UpdateOutcome, String> {
     let destination = exe
         .parent()
         .ok_or_else(|| "Không xác định được thư mục cài đặt.".to_owned())?;
-    spawn_helper(&source, destination)?;
+    let plan = replacement_plan(&source, destination, tag)?;
+    spawn_helper(&plan)?;
     Ok(UpdateOutcome::Restarting)
 }
 
@@ -330,6 +531,133 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verifies_required_sha256_release_digest() {
+        let bytes = b"portable zip bytes";
+        let digest = format!("sha256:{}", sha256_hex(bytes));
+        assert_eq!(verify_digest(bytes, Some(&digest)), Ok(()));
+        assert!(verify_digest(bytes, None).is_err());
+        assert!(verify_digest(bytes, Some("sha256:bad")).is_err());
+        assert!(
+            verify_digest(
+                bytes,
+                Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_update_helper_success_and_failure_results() {
+        assert_eq!(
+            parse_helper_result(r#"{"ok":true,"version":"v0.2.1","message":""}"#),
+            Ok(HelperResult::Success {
+                version: "v0.2.1".into()
+            })
+        );
+        assert_eq!(
+            parse_helper_result(
+                r#"{"ok":false,"version":"v0.2.1","message":"rollback failed","recovery_dir":"C:\\temp\\backup"}"#
+            ),
+            Ok(HelperResult::Failed {
+                version: "v0.2.1".into(),
+                message: "rollback failed".into(),
+                recovery_dir: Some(PathBuf::from(r"C:\temp\backup")),
+            })
+        );
+        assert!(parse_helper_result("not json").is_err());
+    }
+
+    #[test]
+    fn consumes_helper_result_once_from_install_folder() {
+        let dir = std::env::temp_dir().join(format!("sev-update-result-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sev-tray.exe");
+        let path = result_path(&exe);
+        std::fs::write(
+            &path,
+            r#"{"ok":false,"version":"v0.2.1","message":"copy failed","recovery_dir":"C:\\temp\\backup"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            take_result(&exe),
+            Ok(Some(HelperResult::Failed { .. }))
+        ));
+        assert_eq!(take_result(&exe), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn helper_failure_becomes_visible_startup_notice() {
+        let result = HelperResult::Failed {
+            version: "v0.2.1".into(),
+            message: "rollback failed".into(),
+            recovery_dir: Some(PathBuf::from(r"C:\temp\backup")),
+        };
+        let (notice, is_error) = result_notice(&result);
+        assert!(is_error);
+        assert!(notice.contains("v0.2.1"));
+        assert!(notice.contains("rollback failed"));
+        assert!(notice.contains(r"C:\temp\backup"));
+        assert!(
+            !result_notice(&HelperResult::Success {
+                version: "v0.2.1".into()
+            })
+            .1
+        );
+    }
+
+    #[test]
+    fn update_result_path_is_stable_for_one_installation_and_distinct_between_installs() {
+        let first = result_path(Path::new(r"C:\Tools\One\sev-tray.exe"));
+        assert_eq!(first, result_path(Path::new(r"C:\Tools\One\sev-tray.exe")));
+        assert_ne!(first, result_path(Path::new(r"C:\Tools\Two\sev-tray.exe")));
+    }
+
+    #[test]
+    fn replacement_plan_requires_nonempty_exe_and_dll() {
+        let dir = std::env::temp_dir().join(format!("sev-stage-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("install");
+        std::fs::create_dir_all(&destination).unwrap();
+        assert!(replacement_plan(&dir, &destination, "v0.2.1").is_err());
+        std::fs::write(dir.join("sev-tray.exe"), b"exe").unwrap();
+        assert!(replacement_plan(&dir, &destination, "v0.2.1").is_err());
+        std::fs::write(dir.join("sev_tsf.dll"), b"dll").unwrap();
+        let plan = replacement_plan(&dir, &destination, "v0.2.1").unwrap();
+        assert_eq!(plan.version, "v0.2.1");
+        assert_eq!(plan.exe_sha256, sha256_hex(b"exe"));
+        assert_eq!(plan.dll_sha256, sha256_hex(b"dll"));
+        assert!(plan.result_file.starts_with(std::env::temp_dir()));
+        assert!(plan.backup_dir.starts_with(dir.parent().unwrap()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn helper_arguments_include_both_hashes_and_result_file() {
+        let plan = ReplacementPlan {
+            version: "v0.2.1".into(),
+            source_dir: PathBuf::from(r"C:\temp\stage"),
+            destination_dir: PathBuf::from(r"C:\Tools\S-EV"),
+            backup_dir: PathBuf::from(r"C:\temp\backup"),
+            result_file: PathBuf::from(r"C:\temp\sev.result"),
+            exe_sha256: "exe-hash".into(),
+            dll_sha256: "dll-hash".into(),
+        };
+        let args = helper_args(&plan, 42);
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ExeHash", "exe-hash"]));
+        assert!(args.windows(2).any(|pair| pair == ["-DllHash", "dll-hash"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-Result", r"C:\temp\sev.result"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-ProcessId", "42"]));
+    }
+
+    #[test]
     fn compares_release_versions() {
         assert_eq!(is_newer("v0.1.0", "0.1.0"), Some(false));
         assert_eq!(is_newer("v0.1.1", "0.1.0"), Some(true));
@@ -344,14 +672,15 @@ mod tests {
             "tag_name": "v0.2.0",
             "assets": [
                 {"name": "notes.txt", "browser_download_url": "https://example.com/notes"},
-                {"name": "S-EV-0.2.0-windows-x64-portable.zip", "browser_download_url": "https://example.com/portable.zip"}
+                {"name": "S-EV-0.2.0-windows-x64-portable.zip", "browser_download_url": "https://example.com/portable.zip", "digest": "sha256:deadbeef"}
             ]
         });
         assert_eq!(
             select_asset(&release),
             Some((
                 "S-EV-0.2.0-windows-x64-portable.zip".to_owned(),
-                "https://example.com/portable.zip".to_owned()
+                "https://example.com/portable.zip".to_owned(),
+                Some("sha256:deadbeef".to_owned())
             ))
         );
     }

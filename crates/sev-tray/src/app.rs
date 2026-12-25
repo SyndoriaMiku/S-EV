@@ -2239,6 +2239,18 @@ pub fn run() -> Result<(), String> {
     if let Some(notice) = app.backend.take_notice() {
         app.status = Some(notice);
     }
+    match update::take_result(&app.exe) {
+        Ok(Some(result)) => {
+            let (notice, is_error) = update::result_notice(&result);
+            if is_error {
+                app.error = Some(notice);
+            } else {
+                app.status = Some(notice);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => app.error = Some(error),
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
