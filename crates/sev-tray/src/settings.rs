@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use sev_config::{Backend, Config, ConfigError, normalize_exclusion};
+use sev_config::{Backend, Config, ConfigError, InputMethod, normalize_exclusion};
 
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
@@ -152,18 +152,28 @@ fn format_label(modifiers: u32, key: &str) -> String {
 }
 
 pub trait HotkeyApi {
-    fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError>;
-    fn unregister(&mut self);
+    fn register(&mut self, id: i32, hotkey: &Hotkey) -> Result<(), HotkeyError>;
+    fn unregister(&mut self, id: i32);
 }
 
 pub struct HotkeyController<A: HotkeyApi> {
     api: A,
     current: Option<Hotkey>,
+    id: i32,
 }
 
 impl<A: HotkeyApi> HotkeyController<A> {
+    #[cfg(test)]
     pub fn new(api: A) -> Self {
-        Self { api, current: None }
+        Self::with_id(api, 1)
+    }
+
+    pub fn with_id(api: A, id: i32) -> Self {
+        Self {
+            api,
+            current: None,
+            id,
+        }
     }
 
     pub fn current(&self) -> Option<&Hotkey> {
@@ -172,7 +182,7 @@ impl<A: HotkeyApi> HotkeyController<A> {
 
     pub fn pause(&mut self) {
         if self.current.take().is_some() {
-            self.api.unregister();
+            self.api.unregister(self.id);
         }
     }
 
@@ -213,19 +223,19 @@ impl<A: HotkeyApi> HotkeyController<A> {
         }
         let previous = self.current.take();
         if previous.is_some() {
-            self.api.unregister();
+            self.api.unregister(self.id);
         }
         let Some(hotkey) = desired else {
             return Ok(());
         };
-        match self.api.register(&hotkey) {
+        match self.api.register(self.id, &hotkey) {
             Ok(()) => {
                 self.current = Some(hotkey);
                 Ok(())
             }
             Err(error) => {
                 if let Some(old) = previous {
-                    if self.api.register(&old).is_ok() {
+                    if self.api.register(self.id, &old).is_ok() {
                         self.current = Some(old);
                     }
                 }
@@ -236,8 +246,12 @@ impl<A: HotkeyApi> HotkeyController<A> {
 }
 
 enum HotkeyCommand {
-    Register(Hotkey, std::sync::mpsc::SyncSender<Result<(), HotkeyError>>),
-    Unregister(std::sync::mpsc::SyncSender<()>),
+    Register(
+        i32,
+        Hotkey,
+        std::sync::mpsc::SyncSender<Result<(), HotkeyError>>,
+    ),
+    Unregister(i32, std::sync::mpsc::SyncSender<()>),
     Quit,
 }
 
@@ -248,7 +262,7 @@ pub struct SystemHotkeyApi {
 }
 
 impl SystemHotkeyApi {
-    pub fn new() -> (Self, Receiver<()>) {
+    pub fn new() -> (Self, Receiver<i32>) {
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -275,21 +289,21 @@ impl Drop for SystemHotkeyApi {
 }
 
 impl HotkeyApi for SystemHotkeyApi {
-    fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
+    fn register(&mut self, id: i32, hotkey: &Hotkey) -> Result<(), HotkeyError> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.commands
-            .send(HotkeyCommand::Register(hotkey.clone(), reply_tx))
+            .send(HotkeyCommand::Register(id, hotkey.clone(), reply_tx))
             .map_err(|_| HotkeyError::RegistrationFailed(0))?;
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap_or(Err(HotkeyError::RegistrationFailed(0)))
     }
 
-    fn unregister(&mut self) {
+    fn unregister(&mut self, id: i32) {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if self
             .commands
-            .send(HotkeyCommand::Unregister(reply_tx))
+            .send(HotkeyCommand::Unregister(id, reply_tx))
             .is_ok()
         {
             let _ = reply_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -297,7 +311,7 @@ impl HotkeyApi for SystemHotkeyApi {
     }
 }
 
-fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sender<()>) {
+fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sender<i32>) {
     use std::sync::mpsc::TryRecvError;
     use std::time::Duration;
     use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError};
@@ -308,8 +322,7 @@ fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sen
         MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_HOTKEY,
     };
 
-    const HOTKEY_ID: i32 = 0x5345;
-    let mut registered: Option<Hotkey> = None;
+    let mut registered: Vec<i32> = Vec::new();
     let mut msg = MSG::default();
     // SAFETY: creates this thread's message queue so RegisterHotKey can post WM_HOTKEY here.
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
@@ -317,17 +330,18 @@ fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sen
     loop {
         loop {
             match commands.try_recv() {
-                Ok(HotkeyCommand::Register(hotkey, reply)) => {
-                    if registered.take().is_some() {
+                Ok(HotkeyCommand::Register(id, hotkey, reply)) => {
+                    if let Some(index) = registered.iter().position(|&existing| existing == id) {
+                        registered.remove(index);
                         // SAFETY: unregisters the hotkey owned by this thread.
-                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                        let _ = unsafe { UnregisterHotKey(None, id) };
                     }
                     let modifiers = HOT_KEY_MODIFIERS(hotkey.modifiers) | MOD_NOREPEAT;
                     // SAFETY: registers a hotkey on this thread; vk comes from validated input.
-                    let result = unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, hotkey.vk) };
+                    let result = unsafe { RegisterHotKey(None, id, modifiers, hotkey.vk) };
                     let mapped = match result {
                         Ok(()) => {
-                            registered = Some(hotkey);
+                            registered.push(id);
                             Ok(())
                         }
                         Err(err) => {
@@ -344,24 +358,26 @@ fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sen
                     };
                     let _ = reply.send(mapped);
                 }
-                Ok(HotkeyCommand::Unregister(reply)) => {
-                    registered = None;
-                    // SAFETY: unregisters the hotkey owned by this thread.
-                    let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                Ok(HotkeyCommand::Unregister(id, reply)) => {
+                    if let Some(index) = registered.iter().position(|&existing| existing == id) {
+                        registered.remove(index);
+                        // SAFETY: unregisters the hotkey owned by this thread.
+                        let _ = unsafe { UnregisterHotKey(None, id) };
+                    }
                     let _ = reply.send(());
                 }
                 Ok(HotkeyCommand::Quit) => {
-                    if registered.take().is_some() {
+                    for id in registered.drain(..) {
                         // SAFETY: unregisters the hotkey owned by this thread.
-                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                        let _ = unsafe { UnregisterHotKey(None, id) };
                     }
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if registered.take().is_some() {
+                    for id in registered.drain(..) {
                         // SAFETY: unregisters the hotkey owned by this thread.
-                        let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                        let _ = unsafe { UnregisterHotKey(None, id) };
                     }
                     return;
                 }
@@ -369,8 +385,11 @@ fn hotkey_thread(commands: Receiver<HotkeyCommand>, events: std::sync::mpsc::Sen
         }
         // SAFETY: drains this thread's message queue without blocking.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
-                let _ = events.send(());
+            if msg.message == WM_HOTKEY {
+                let id = msg.wParam.0 as i32;
+                if id == 1 || id == 2 {
+                    let _ = events.send(id);
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -405,8 +424,10 @@ impl std::error::Error for SettingsError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub backend: Backend,
+    pub input_method: InputMethod,
     pub enabled: bool,
     pub toggle_hotkey: String,
+    pub toggle_method_hotkey: String,
     pub excluded_apps: Vec<String>,
     pub new_exclusion: String,
     pub start_with_windows: bool,
@@ -416,8 +437,10 @@ impl SettingsDraft {
     pub fn from_config(config: &Config) -> Self {
         Self {
             backend: config.backend,
+            input_method: config.input_method,
             enabled: config.enabled,
             toggle_hotkey: config.toggle_hotkey.clone().unwrap_or_default(),
+            toggle_method_hotkey: config.toggle_method_hotkey.clone().unwrap_or_default(),
             excluded_apps: config.excluded_apps.clone(),
             new_exclusion: String::new(),
             start_with_windows: config.start_with_windows,
@@ -427,6 +450,14 @@ impl SettingsDraft {
     pub fn to_config(&self) -> Result<Config, SettingsError> {
         let toggle_hotkey = {
             let trimmed = self.toggle_hotkey.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_hotkey(trimmed).map_err(SettingsError::Hotkey)?.label)
+            }
+        };
+        let toggle_method_hotkey = {
+            let trimmed = self.toggle_method_hotkey.trim();
             if trimmed.is_empty() {
                 None
             } else {
@@ -443,8 +474,10 @@ impl SettingsDraft {
         Ok(Config {
             enabled: self.enabled,
             backend: self.backend,
+            input_method: self.input_method,
             excluded_apps,
             toggle_hotkey,
+            toggle_method_hotkey,
             start_with_windows: self.start_with_windows,
         })
     }
@@ -598,6 +631,25 @@ impl SettingsController {
         draft.enabled = config.enabled;
         Ok(config)
     }
+
+    /// Toggles only the saved input method; unsaved draft edits are preserved.
+    pub fn toggle_input_method<F>(
+        &mut self,
+        draft: &mut SettingsDraft,
+        apply: F,
+    ) -> Result<Config, SettingsError>
+    where
+        F: FnMut(&Config) -> Result<(), String>,
+    {
+        let mut candidate = self.config.clone();
+        candidate.input_method = match candidate.input_method {
+            InputMethod::Telex => InputMethod::Vni,
+            InputMethod::Vni => InputMethod::Telex,
+        };
+        let config = self.commit_candidate(candidate, apply)?;
+        draft.input_method = config.input_method;
+        Ok(config)
+    }
 }
 
 #[cfg(test)]
@@ -607,7 +659,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
-    use sev_config::{Backend, Config};
+    use sev_config::{Backend, Config, InputMethod};
 
     use super::{
         Hotkey, HotkeyApi, HotkeyController, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
@@ -630,7 +682,7 @@ mod tests {
     }
 
     impl HotkeyApi for RecordingHotkeyApi {
-        fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
+        fn register(&mut self, _id: i32, hotkey: &Hotkey) -> Result<(), HotkeyError> {
             self.calls
                 .borrow_mut()
                 .push(format!("register:{}", hotkey.label));
@@ -641,7 +693,7 @@ mod tests {
             }
         }
 
-        fn unregister(&mut self) {
+        fn unregister(&mut self, _id: i32) {
             self.calls.borrow_mut().push("unregister".to_string());
         }
     }
@@ -1218,8 +1270,10 @@ mod tests {
             &Config {
                 enabled: true,
                 backend: Backend::Hook,
+                input_method: InputMethod::Telex,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: Some("Ctrl+Shift+V".into()),
+                toggle_method_hotkey: None,
                 start_with_windows: false,
             },
         )
@@ -1251,6 +1305,79 @@ mod tests {
         assert_eq!(draft.excluded_apps, ["code.exe"]);
         assert_eq!(draft.new_exclusion, "vim.exe");
         assert!(!draft.enabled, "only enabled is mirrored into the draft");
+    }
+
+    #[test]
+    fn method_hotkey_toggle_saves_only_method_and_preserves_other_draft_edits() {
+        let dir = test_dir("method_hotkey_preserves_draft");
+        let path = dir.join("sev.json");
+        sev_config::save(
+            &path,
+            &Config {
+                backend: Backend::Hook,
+                input_method: InputMethod::Telex,
+                toggle_hotkey: Some("Ctrl+Shift+V".into()),
+                toggle_method_hotkey: Some("Alt+F8".into()),
+                excluded_apps: vec!["notepad.exe".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.backend = Backend::Tsf;
+        draft.toggle_hotkey = "Ctrl+Alt+Q".into();
+        draft.toggle_method_hotkey = "F8".into();
+        draft.excluded_apps = vec!["code.exe".into()];
+        draft.new_exclusion = "vim.exe".into();
+
+        let saved = controller
+            .toggle_input_method(&mut draft, |config| {
+                assert_eq!(config.input_method, InputMethod::Vni);
+                assert_eq!(config.backend, Backend::Hook);
+                assert_eq!(config.toggle_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+                assert_eq!(config.toggle_method_hotkey.as_deref(), Some("Alt+F8"));
+                assert_eq!(config.excluded_apps, ["notepad.exe"]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(saved.input_method, InputMethod::Vni);
+        assert_eq!(
+            sev_config::load(&path).config.input_method,
+            InputMethod::Vni
+        );
+        assert_eq!(draft.input_method, InputMethod::Vni);
+        assert_eq!(draft.backend, Backend::Tsf);
+        assert_eq!(draft.toggle_hotkey, "Ctrl+Alt+Q");
+        assert_eq!(draft.toggle_method_hotkey, "F8");
+        assert_eq!(draft.excluded_apps, ["code.exe"]);
+        assert_eq!(draft.new_exclusion, "vim.exe");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn method_hotkey_toggle_rolls_back_when_apply_fails() {
+        let dir = test_dir("method_toggle_apply_failure");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.backend = Backend::Tsf;
+        draft.toggle_hotkey = "Alt+F8".into();
+        draft.excluded_apps = vec!["code.exe".into()];
+
+        assert!(
+            controller
+                .toggle_input_method(&mut draft, |_| Err("hotkey conflict".to_owned()))
+                .is_err()
+        );
+        assert_eq!(controller.config().input_method, InputMethod::Telex);
+        assert_eq!(
+            sev_config::load(&path).config.input_method,
+            InputMethod::Telex
+        );
+        assert_eq!(draft.input_method, InputMethod::Telex);
+        assert_eq!(draft.backend, Backend::Tsf);
+        assert_eq!(draft.toggle_hotkey, "Alt+F8");
+        assert_eq!(draft.excluded_apps, ["code.exe"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

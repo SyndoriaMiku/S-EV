@@ -2,7 +2,8 @@
 //! passes an `InputSink` that reports how many injected events Windows accepted. The engine
 //! commits its shown text only after delivery, so its state never claims text that did not land.
 
-use sev_core::{WordBuffer, is_boundary};
+use sev_config::InputMethod;
+use sev_core::{WordBuffer, is_boundary_for};
 
 use crate::edit_diff::{Edit, edit_diff};
 
@@ -86,8 +87,10 @@ pub struct KeyEvent {
     pub chord: bool,
     /// The foreground window changed since the previous event.
     pub foreground_changed: bool,
-    /// Telex applies to the foreground app right now.
+    /// Telex or VNI applies to the foreground app right now.
     pub active: bool,
+    /// Input method currently selected for the foreground app.
+    pub method: InputMethod,
 }
 
 /// What the hook does with the physical key.
@@ -144,15 +147,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Extends the word with an ASCII letter. The caller passes every other key through.
+    /// Extends the word with an ASCII letter or (in VNI mode) a digit. The caller passes every
+    /// other key through.
     pub fn typed<S: InputSink>(&mut self, sink: &mut S, c: char) -> Step {
         if self.typed == MAX_WORD_CHARS {
             self.reset();
             return Step::Pass;
         }
+        let result = self.buffer.push_key(c);
+        if !result.consumed {
+            self.reset();
+            return Step::Pass;
+        }
         self.typed += 1;
-        let desired = self.buffer.push(c);
-        self.show(sink, &desired)
+        self.show(sink, &result.display)
     }
 
     /// Deletes one character of an owned word. With no owned text the key passes through.
@@ -170,6 +178,14 @@ impl Engine {
         self.buffer.clear();
         self.shown.clear();
         self.typed = 0;
+    }
+
+    pub fn buffer_method(&self) -> InputMethod {
+        self.buffer.method()
+    }
+
+    pub fn set_method(&mut self, method: InputMethod) {
+        self.buffer.set_method(method);
     }
 
     /// Sends the edit to `desired` and commits it only if the OS accepted every event.
@@ -220,11 +236,15 @@ pub fn decide_key<S: InputSink>(engine: &mut Engine, sink: &mut S, event: &KeyEv
         engine.reset();
         return Step::Pass;
     }
+    if engine.buffer_method() != event.method {
+        engine.reset();
+        engine.set_method(event.method);
+    }
     if event.vk == VK_BACK {
         return engine.backspace(sink);
     }
     match event.translated {
-        Some(c) if c.is_ascii() && !is_boundary(c) => engine.typed(sink, c),
+        Some(c) if c.is_ascii() && !is_boundary_for(event.method, c) => engine.typed(sink, c),
         _ => {
             engine.reset();
             Step::Pass
@@ -237,8 +257,8 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::{
-        Delivery, Engine, InputSink, KeyEvent, MAX_WORD_CHARS, Origin, SEV_EXTRA_INFO, Step,
-        classify_delivery, decide_key, origin_of,
+        Delivery, Engine, InputMethod, InputSink, KeyEvent, MAX_WORD_CHARS, Origin, SEV_EXTRA_INFO,
+        Step, classify_delivery, decide_key, origin_of,
     };
     use crate::edit_diff::Edit;
 
@@ -276,6 +296,7 @@ mod tests {
             chord: false,
             foreground_changed: false,
             active: true,
+            method: InputMethod::Telex,
         }
     }
 
@@ -317,6 +338,81 @@ mod tests {
     fn first_letter_is_inserted() {
         let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
         assert_eq!(press(&mut engine, &mut sink, letter('a')), Step::Swallow);
+        assert_eq!(sink.last(), edit(0, &[0x0061]));
+    }
+
+    #[test]
+    fn vni_digits_edit_unicode_output_and_telex_digits_pass_through() {
+        let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
+        assert_eq!(
+            press(
+                &mut engine,
+                &mut sink,
+                KeyEvent {
+                    method: InputMethod::Vni,
+                    ..letter('a')
+                }
+            ),
+            Step::Swallow
+        );
+        assert_eq!(
+            press(
+                &mut engine,
+                &mut sink,
+                KeyEvent {
+                    method: InputMethod::Vni,
+                    ..letter('1')
+                }
+            ),
+            Step::Swallow
+        );
+        assert_eq!(sink.last(), edit(1, &[0x00E1]));
+        assert_eq!(
+            press(
+                &mut engine,
+                &mut sink,
+                KeyEvent {
+                    method: InputMethod::Vni,
+                    ..backspace()
+                }
+            ),
+            Step::Swallow
+        );
+        assert_eq!(sink.last(), edit(1, &[0x0061]));
+
+        let (mut telex, mut telex_sink) = (Engine::default(), FakeSink::default());
+        assert_eq!(
+            press(&mut telex, &mut telex_sink, letter('a')),
+            Step::Swallow
+        );
+        assert_eq!(press(&mut telex, &mut telex_sink, letter('1')), Step::Pass);
+        assert_eq!(telex_sink.last(), edit(0, &[0x0061]));
+    }
+
+    #[test]
+    fn switching_method_resets_the_owned_word_before_new_keys() {
+        let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
+        press(
+            &mut engine,
+            &mut sink,
+            KeyEvent {
+                method: InputMethod::Vni,
+                ..letter('a')
+            },
+        );
+        press(
+            &mut engine,
+            &mut sink,
+            KeyEvent {
+                method: InputMethod::Vni,
+                ..letter('1')
+            },
+        );
+        assert_eq!(
+            press(&mut engine, &mut sink, letter('a')),
+            Step::Swallow,
+            "the first Telex key after switching should start a fresh word"
+        );
         assert_eq!(sink.last(), edit(0, &[0x0061]));
     }
 

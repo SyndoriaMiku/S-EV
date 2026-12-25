@@ -1,19 +1,26 @@
 # S-EV
 
-S-EV is a Vietnamese simple-Telex input method for Windows 10/11 x64. It offers
-two input backends, **Hook** and **TSF**, a tray icon with Vietnamese/English
-state, per-application exclusions, an optional toggle hotkey, and portable
-configuration stored in `sev.json` beside `sev-tray.exe`.
+S-EV is a Vietnamese input method for Windows 10/11 x64 with **Telex** and
+**VNI** typing methods. It offers two input backends, **Hook** and **TSF**, a
+tray icon with Vietnamese/English state, per-application exclusions, optional
+toggle hotkeys, and portable configuration stored in `sev.json` beside
+`sev-tray.exe`.
 
 ## Features
 
-- **Simple Telex** (`Telex đơn giản`): `tieengs` -> `tiếng`,
-  `thuowngf` -> `thường`, `hoaf` -> `hòa`. A standalone `w` stays `w`;
-  `aw`/`ow`/`uw` form `ă`/`ơ`/`ư`, and `uow` forms `ươ`.
+- **Telex đơn giản**: `tieengs` -> `tiếng`, `thuowngf` -> `thường`,
+  `hoaf` -> `hòa`. A standalone `w` stays `w`; `aw`/`ow`/`uw` form
+  `ă`/`ơ`/`ư`, and `uow` forms `ươ`.
+- **VNI**: `a1` -> `á`, `a2` -> `à`, `a3` -> `ả`, `a4` -> `ã`, `a5` -> `ạ`;
+  `a6`/`e6`/`o6` add the circumflex, `o7`/`u7` add the horn, `a8` adds breve,
+  and `d9` strokes `d`. Marker order is flexible (`a61`/`a16` -> `ấ`,
+  `tie6ng1` -> `tiếng`, `thu7o7ng2` -> `thường`). A repeated active marker
+  cancels its mark and types that digit literally.
 - **Old-style tone placement**: `hòa`, `thúy`, `khỏe`; closed syllables place
-  the tone on the last vowel (`đoạn`, `toán`, `hoàng`, `thủy`).
-- **Repeated tone key cancels the tone and types the key literally**:
-  `sé` + `s` -> `ses`, then `session` -> `sesion`.
+  the tone on the last vowel (`đoạn`, `toán`, `hoàng`, `thủy`) for either
+  selected typing method.
+- **Repeated tone marker cancels the tone and types the key literally**:
+  Telex `sé` + `s` -> `ses`; VNI `a11` -> `a1`, `a66` -> `a6`, `o77` -> `o7`.
 - **Accurate Backspace** removes one logical character, including Vietnamese
   characters produced by S-EV.
 - **Two backends**:
@@ -26,18 +33,22 @@ configuration stored in `sev.json` beside `sev-tray.exe`.
   - Single left-click toggles E/V immediately.
   - Double left-click opens the full settings window.
   - Right-click opens a compact, borderless popup panel (no taskbar button or
-    Alt-Tab entry) with V/E, Hook/TSF, shortcuts to settings sections, and
-    Cài đặt / Quản trị / Thoát. It closes when clicking outside or pressing Esc.
+    Alt-Tab entry) with V/E, Hook/TSF, an immediate `Telex`/`VNI` picker,
+    shortcuts to settings sections, and Cài đặt / Quản trị / Thoát. It closes
+    when clicking outside or pressing Esc.
 - **Dark settings window** with a top control strip (**Bật / Tắt**, **Bảng mã**
-  Unicode, **Kiểu gõ**, **Cơ chế**), sidebar sections **Gõ tiếng Việt**,
-  **Phím tắt**, **Ứng dụng**, **Hệ thống**, **Thông tin**, and **Lưu cài đặt**.
+  Unicode, **Kiểu gõ** dropdown (`Telex`/`VNI`), **Cơ chế**), sidebar sections
+  **Gõ tiếng Việt**, **Phím tắt**, **Ứng dụng**, **Hệ thống**, **Thông tin**, and
+  **Lưu cài đặt**. The compact right-click panel also has an immediate Telex/VNI
+  picker.
 - **Per-application exclusions**: excluded `.exe` apps receive all keys
   unchanged. Add apps by typing an executable name, by pressing and dragging
   **Kéo chọn cửa sổ** onto a window (the hovered window gets a purple border;
   releasing the left button immediately selects the window under the pointer
   and fills its process name into the text box for confirmation with **Thêm**),
   or by a one-time import from a `setting.tree` exclusion file.
-- **Toggle hotkey**: choose `Ctrl` / `Shift` / `Alt` / `Win` with a letter,
+- **Two optional hotkeys**: set one to toggle English/Vietnamese and one to
+  switch Telex/VNI. Choose `Ctrl` / `Shift` / `Alt` / `Win` with a letter,
   digit, or function key. A hotkey already used by another program is rejected
   and the previous registration is restored when possible.
 - **Start with Windows**: optional hidden tray startup; writes a per-user
@@ -62,11 +73,14 @@ loaded DLL.
 ## Portable Hook mode
 
 1. Put `sev-tray.exe` in any folder writable by the current user.
-2. Run `sev-tray.exe`; defaults are Vietnamese enabled, backend `hook`, no
-   exclusions, and no toggle hotkey.
-3. Type in the target app using simple Telex. Closing the settings window hides
-   it to the tray; use **Thoát** in the right-click panel to exit.
-4. Only one tray instance runs per Windows session.
+2. Run `sev-tray.exe`; defaults are Vietnamese enabled, backend `hook`, Telex,
+   no exclusions, and no hotkeys.
+3. Choose `Telex` or `VNI` in the header or **Gõ tiếng Việt** section, then
+   click **Lưu cài đặt**. Use the right-click panel's picker to change and save
+   the method immediately.
+4. Type in the target app using the selected method. Closing the settings
+   window hides it to the tray; use **Thoát** in the right-click panel to exit.
+5. Only one tray instance runs per Windows session.
 
 Hook processes keys only when the foreground app's keyboard layout primary
 language is English or Vietnamese. Other layouts pass keys through and reset
@@ -107,9 +121,10 @@ so do not move the DLL while it is registered.
 ## Settings
 
 - **Gõ tiếng Việt** - master on/off switch (also toggled by tray single-click,
-  the compact panel V/E control, and the optional hotkey) and current
-  backend/hotkey status.
-- **Phím tắt** - E/V toggle hotkey editor.
+  the compact panel V/E control, and the optional hotkey), the `Telex`/`VNI`
+  dropdown, and current backend/hotkey status.
+- **Phím tắt** - editors for the E/V toggle hotkey and the Telex/VNI switch
+  hotkey.
 - **Ứng dụng** - exclusion list with manual entry, window drag picker, and
   one-time `setting.tree` import.
 - **Hệ thống** - start with Windows, TSF registration/unregistration, open
@@ -122,15 +137,18 @@ so do not move the DLL while it is registered.
 {
   "enabled": true,
   "backend": "hook",
+  "input_method": "telex",
   "excluded_apps": ["code.exe", "devenv.exe"],
   "toggle_hotkey": null,
+  "toggle_method_hotkey": null,
   "start_with_windows": false
 }
 ```
 
-`toggle_hotkey` is `null` when unset; an empty string is also accepted and saved
-as `null`. If `sev.json` is missing, defaults are used. Saves write a temporary
-file, keep the previous file as `sev.json.bak`, and replace `sev.json`
-atomically. Corrupt configuration is left untouched and defaults are used with a
-warning until fixed or deleted.
+`input_method` is `"telex"` or `"vni"`; older files without it default to
+`"telex"`. `toggle_hotkey` and `toggle_method_hotkey` are `null` when unset; an
+empty string is also accepted and saved as `null`. If `sev.json` is missing,
+defaults are used. Saves write a temporary file, keep the previous file as
+`sev.json.bak`, and replace `sev.json` atomically. Corrupt configuration is left
+untouched and defaults are used with a warning until fixed or deleted.
 

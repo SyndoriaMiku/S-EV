@@ -10,6 +10,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+pub use sev_core::InputMethod;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,8 +25,10 @@ pub enum Backend {
 pub struct Config {
     pub enabled: bool,
     pub backend: Backend,
+    pub input_method: InputMethod,
     pub excluded_apps: Vec<String>,
     pub toggle_hotkey: Option<String>,
+    pub toggle_method_hotkey: Option<String>,
     pub start_with_windows: bool,
 }
 
@@ -34,8 +37,10 @@ impl Default for Config {
         Self {
             enabled: true,
             backend: Backend::Hook,
+            input_method: InputMethod::Telex,
             excluded_apps: Vec::new(),
             toggle_hotkey: None,
+            toggle_method_hotkey: None,
             start_with_windows: false,
         }
     }
@@ -56,9 +61,16 @@ impl Config {
             .map(str::trim)
             .filter(|hotkey| !hotkey.is_empty())
             .map(str::to_owned);
+        let toggle_method_hotkey = self
+            .toggle_method_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|hotkey| !hotkey.is_empty())
+            .map(str::to_owned);
         Ok(Config {
             excluded_apps,
             toggle_hotkey,
+            toggle_method_hotkey,
             ..self.clone()
         })
     }

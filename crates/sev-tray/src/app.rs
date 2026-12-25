@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui;
-use sev_config::{Backend, Config};
+use sev_config::{Backend, Config, InputMethod};
 use sev_hook::ElevationError;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -151,22 +151,27 @@ fn create_tray(enabled: bool) -> Result<TrayIcon, String> {
 
 fn apply_services_with_diagnostic<H: HotkeyApi, O: BackendOps>(
     hotkeys: &mut HotkeyController<H>,
+    method_hotkeys: &mut HotkeyController<H>,
     backend: &mut BackendManager<O>,
     config: &Config,
 ) -> Result<Option<String>, String> {
     let diagnostic = hotkeys
         .apply_configured(config.toggle_hotkey.as_deref())
         .map_err(|error| error.to_string())?;
+    let method_diagnostic = method_hotkeys
+        .apply_configured(config.toggle_method_hotkey.as_deref())
+        .map_err(|error| error.to_string())?;
     backend.apply(config).map_err(|error| error.to_string())?;
-    Ok(diagnostic)
+    Ok(diagnostic.or(method_diagnostic))
 }
 
 fn apply_services<H: HotkeyApi, O: BackendOps>(
     hotkeys: &mut HotkeyController<H>,
+    method_hotkeys: &mut HotkeyController<H>,
     backend: &mut BackendManager<O>,
     config: &Config,
 ) -> Result<(), String> {
-    apply_services_with_diagnostic(hotkeys, backend, config).map(|_| ())
+    apply_services_with_diagnostic(hotkeys, method_hotkeys, backend, config).map(|_| ())
 }
 
 fn custom_family(name: &str) -> egui::FontFamily {
@@ -564,6 +569,22 @@ fn header_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui))
     });
 }
 
+fn method_combo(ui: &mut egui::Ui, id: &str, value: &mut InputMethod, width: f32) -> bool {
+    let before = *value;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(
+            egui::RichText::new(value.label())
+                .font(strong_font(13.0))
+                .color(TEXT),
+        )
+        .width(width)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, InputMethod::Telex, "Telex");
+            ui.selectable_value(value, InputMethod::Vni, "VNI");
+        });
+    before != *value
+}
+
 fn fixed_field(ui: &mut egui::Ui, text: &str, width: f32) {
     ui.allocate_ui_with_layout(
         egui::vec2(width, 30.0),
@@ -812,6 +833,7 @@ fn open_keyboard_settings_action<O: BackendOps>(
 fn restart_elevated_with_services<B, H, O, F>(
     instance: &mut SingleInstance<B>,
     hotkeys: &mut HotkeyController<H>,
+    method_hotkeys: &mut HotkeyController<H>,
     backend: &mut BackendManager<O>,
     config: &Config,
     exe: &Path,
@@ -842,11 +864,12 @@ where
     }
 
     hotkeys.pause();
+    method_hotkeys.pause();
     let mut paused = config.clone();
     paused.enabled = false;
     if let Err(error) = backend.apply(&paused) {
         let mut message = format!("could not stop input backend before restart: {error}");
-        if let Err(restore) = apply_services(hotkeys, backend, config) {
+        if let Err(restore) = apply_services(hotkeys, method_hotkeys, backend, config) {
             message = format!("{message}; {restore}");
         }
         return RestartOutcome::Failed { message };
@@ -862,7 +885,7 @@ where
                     ),
                 };
             }
-            match apply_services(hotkeys, backend, config) {
+            match apply_services(hotkeys, method_hotkeys, backend, config) {
                 Ok(()) => RestartOutcome::StayedAlive { message },
                 Err(error) => RestartOutcome::StayedAlive {
                     message: format!("{message} Could not restore input services: {error}"),
@@ -871,7 +894,7 @@ where
         }
         RestartOutcome::Failed { message } => {
             if instance.is_held() {
-                match apply_services(hotkeys, backend, config) {
+                match apply_services(hotkeys, method_hotkeys, backend, config) {
                     Ok(()) => RestartOutcome::Failed { message },
                     Err(error) => RestartOutcome::Failed {
                         message: format!("{message} Could not restore input services: {error}"),
@@ -893,7 +916,9 @@ struct TrayApp {
     draft: SettingsDraft,
     backend: BackendManager<SystemOps>,
     hotkeys: HotkeyController<SystemHotkeyApi>,
-    hotkey_events: std::sync::mpsc::Receiver<()>,
+    method_hotkeys: HotkeyController<SystemHotkeyApi>,
+    hotkey_events: std::sync::mpsc::Receiver<i32>,
+    method_hotkey_events: std::sync::mpsc::Receiver<i32>,
     instance: TrayInstance,
     exe: PathBuf,
     tsf_admin: SystemTsfAdmin,
@@ -937,13 +962,14 @@ impl TrayApp {
             draft,
             backend,
             hotkeys,
+            method_hotkeys,
             exe,
             error,
             status,
             ..
         } = self;
         let result = controller.commit(next, |config| {
-            apply_services(hotkeys, backend, config)?;
+            apply_services(hotkeys, method_hotkeys, backend, config)?;
             crate::startup::apply(config.start_with_windows, exe)
         });
         match result {
@@ -979,13 +1005,14 @@ impl TrayApp {
                 draft,
                 backend,
                 hotkeys,
+                method_hotkeys,
                 error,
                 status,
                 ..
             } = self;
-            match controller
-                .toggle_enabled(draft, |config| apply_services(hotkeys, backend, config))
-            {
+            match controller.toggle_enabled(draft, |config| {
+                apply_services(hotkeys, method_hotkeys, backend, config)
+            }) {
                 Ok(config) => {
                     *error = None;
                     let notice = backend.take_notice();
@@ -1012,6 +1039,39 @@ impl TrayApp {
         self.update_tooltip(&tooltip_config);
     }
 
+    fn toggle_input_method(&mut self) {
+        let outcome = {
+            let Self {
+                controller,
+                draft,
+                backend,
+                hotkeys,
+                method_hotkeys,
+                error,
+                status,
+                ..
+            } = self;
+            match controller.toggle_input_method(draft, |config| {
+                apply_services(hotkeys, method_hotkeys, backend, config)
+            }) {
+                Ok(config) => {
+                    *error = None;
+                    *status = Some(format!(
+                        "Đã chuyển kiểu gõ sang {}",
+                        config.input_method.label()
+                    ));
+                    Some(config)
+                }
+                Err(err) => {
+                    *error = Some(err.to_string());
+                    None
+                }
+            }
+        };
+        let tooltip_config = outcome.unwrap_or_else(|| self.controller.config().clone());
+        self.update_tooltip(&tooltip_config);
+    }
+
     fn request_restart_elevated(&mut self, ctx: &egui::Context) {
         if !self.controller.restart_elevated_available() {
             self.error = Some(
@@ -1025,6 +1085,7 @@ impl TrayApp {
         let outcome = restart_elevated_with_services(
             &mut self.instance,
             &mut self.hotkeys,
+            &mut self.method_hotkeys,
             &mut self.backend,
             &current,
             &exe,
@@ -1316,11 +1377,18 @@ impl TrayApp {
 
     fn handle_hotkey_events(&mut self) {
         let mut toggled = false;
+        let mut method_toggled = false;
         while self.hotkey_events.try_recv().is_ok() {
             toggled = true;
         }
+        while self.method_hotkey_events.try_recv().is_ok() {
+            method_toggled = true;
+        }
         if toggled {
             self.toggle_enabled();
+        }
+        if method_toggled {
+            self.toggle_input_method();
         }
     }
 
@@ -1328,6 +1396,7 @@ impl TrayApp {
         let ctx = root_ui.ctx().clone();
         let mut toggle_enabled = false;
         let mut set_backend = None;
+        let mut set_method = None;
         let mut open_section = None;
         let mut restart = false;
         let mut exit = false;
@@ -1405,11 +1474,22 @@ impl TrayApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Kiểu gõ").size(11.5).color(MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new("Telex đơn giản")
-                                    .font(strong_font(12.5))
-                                    .color(TEXT),
-                            );
+                            let selected = draft.input_method;
+                            let mut next = selected;
+                            egui::ComboBox::from_id_salt("sev-compact-method")
+                                .selected_text(
+                                    egui::RichText::new(selected.label())
+                                        .font(strong_font(12.5))
+                                        .color(TEXT),
+                                )
+                                .width(76.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut next, InputMethod::Telex, "Telex");
+                                    ui.selectable_value(&mut next, InputMethod::Vni, "VNI");
+                                });
+                            if next != selected {
+                                set_method = Some(next);
+                            }
                         });
                     });
                     ui.add_space(5.0);
@@ -1488,6 +1568,13 @@ impl TrayApp {
             let config = saved.unwrap_or_else(|| self.controller.config().clone());
             self.update_tooltip(&config);
         }
+        if let Some(method) = set_method {
+            let mut next = SettingsDraft::from_config(self.controller.config());
+            next.input_method = method;
+            let saved = self.commit(&next);
+            let config = saved.unwrap_or_else(|| self.controller.config().clone());
+            self.update_tooltip(&config);
+        }
         if let Some(section) = open_section {
             self.open_settings_at(&ctx, section);
         }
@@ -1516,6 +1603,7 @@ impl TrayApp {
                 draft,
                 backend,
                 hotkeys,
+                method_hotkeys,
                 error,
                 status,
                 tsf_state,
@@ -1570,7 +1658,7 @@ impl TrayApp {
                         header_field(ui, "Bảng mã", |ui| fixed_field(ui, "Unicode", 86.0));
                         ui.add_space(24.0);
                         header_field(ui, "Kiểu gõ", |ui| {
-                            fixed_field(ui, "Telex đơn giản", 104.0)
+                            method_combo(ui, "sev-header-method", &mut draft.input_method, 88.0);
                         });
                         ui.add_space(24.0);
                         header_field(ui, "Cơ chế", |ui| {
@@ -1659,6 +1747,25 @@ impl TrayApp {
                                         "",
                                         &mut draft.enabled,
                                     );
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Kiểu gõ")
+                                                .font(strong_font(14.5))
+                                                .color(TEXT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                method_combo(
+                                                    ui,
+                                                    "sev-overview-method",
+                                                    &mut draft.input_method,
+                                                    100.0,
+                                                );
+                                            },
+                                        );
+                                    });
                                 });
                                 ui.add_space(24.0);
                                 group_title(ui, "Hiện tại");
@@ -1671,9 +1778,20 @@ impl TrayApp {
                                 let registered = hotkeys
                                     .current()
                                     .map_or("Không có", |hotkey| hotkey.label.as_str());
+                                let method_hotkey = method_hotkeys
+                                    .current()
+                                    .map_or("Không có", |hotkey| hotkey.label.as_str());
                                 key_value_row(ui, "Cơ chế đang chạy", active);
                                 ui.add_space(4.0);
-                                key_value_row(ui, "Phím tắt toàn cục", registered);
+                                key_value_row(
+                                    ui,
+                                    "Kiểu gõ",
+                                    controller.config().input_method.label(),
+                                );
+                                ui.add_space(4.0);
+                                key_value_row(ui, "Phím tắt E/V", registered);
+                                ui.add_space(4.0);
+                                key_value_row(ui, "Phím tắt Telex/VNI", method_hotkey);
                             }
                             SettingsSection::Hotkeys => {
                                 section_heading(ui, SettingsSection::Hotkeys.label());
@@ -1685,6 +1803,16 @@ impl TrayApp {
                                     );
                                     ui.add_space(10.0);
                                     hotkey_editor(ui, &mut draft.toggle_hotkey);
+                                });
+                                ui.add_space(14.0);
+                                surface(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Phím chuyển Telex/VNI")
+                                            .font(strong_font(14.5))
+                                            .color(TEXT),
+                                    );
+                                    ui.add_space(10.0);
+                                    hotkey_editor(ui, &mut draft.toggle_method_hotkey);
                                 });
                             }
                             SettingsSection::Apps => {
@@ -2033,7 +2161,9 @@ pub fn run() -> Result<(), String> {
 
     let (controller, draft, _diagnostic) = SettingsController::open(config_path);
     let (hotkey_api, hotkey_events) = SystemHotkeyApi::new();
-    let hotkeys = HotkeyController::new(hotkey_api);
+    let hotkeys = HotkeyController::with_id(hotkey_api, 1);
+    let (method_hotkey_api, method_hotkey_events) = SystemHotkeyApi::new();
+    let method_hotkeys = HotkeyController::with_id(method_hotkey_api, 2);
     let backend = BackendManager::new(SystemOps::new());
     let mut tsf_admin = SystemTsfAdmin::new(exe.clone());
     let tsf_state = tsf_admin.state();
@@ -2042,7 +2172,9 @@ pub fn run() -> Result<(), String> {
         draft,
         backend,
         hotkeys,
+        method_hotkeys,
         hotkey_events,
+        method_hotkey_events,
         instance,
         exe,
         tsf_admin,
@@ -2070,7 +2202,12 @@ pub fn run() -> Result<(), String> {
     };
 
     let initial = app.controller.config().clone();
-    match apply_services_with_diagnostic(&mut app.hotkeys, &mut app.backend, &initial) {
+    match apply_services_with_diagnostic(
+        &mut app.hotkeys,
+        &mut app.method_hotkeys,
+        &mut app.backend,
+        &initial,
+    ) {
         Ok(Some(diagnostic)) => app.error = Some(diagnostic),
         Ok(None) => {}
         Err(err) => app.error = Some(err),
@@ -2161,7 +2298,7 @@ mod tests {
     }
 
     impl HotkeyApi for FakeHotkeyApi {
-        fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
+        fn register(&mut self, _id: i32, hotkey: &Hotkey) -> Result<(), HotkeyError> {
             self.calls
                 .borrow_mut()
                 .push(format!("register:{}", hotkey.label));
@@ -2173,7 +2310,7 @@ mod tests {
             }
         }
 
-        fn unregister(&mut self) {
+        fn unregister(&mut self, _id: i32) {
             self.calls.borrow_mut().push("unregister".to_owned());
             self.registered.set(false);
         }
@@ -2285,6 +2422,7 @@ mod tests {
 
     struct Fixture {
         hotkeys: HotkeyController<FakeHotkeyApi>,
+        method_hotkeys: HotkeyController<FakeHotkeyApi>,
         backend: BackendManager<FakeOps>,
         calls: Rc<RefCell<Vec<String>>>,
         registered: Rc<Cell<bool>>,
@@ -2297,10 +2435,12 @@ mod tests {
         let (hotkey_api, calls, registered) = FakeHotkeyApi::new(None);
         let (ops, events, active) = FakeOps::new();
         let mut hotkeys = HotkeyController::new(hotkey_api);
+        let mut method_hotkeys = HotkeyController::new(FakeHotkeyApi::new(None).0);
         let mut backend = BackendManager::new(ops);
-        apply_services(&mut hotkeys, &mut backend, config).unwrap();
+        apply_services(&mut hotkeys, &mut method_hotkeys, &mut backend, config).unwrap();
         Fixture {
             hotkeys,
+            method_hotkeys,
             backend,
             calls,
             registered,
@@ -2315,15 +2455,21 @@ mod tests {
         let (hotkey_api, calls, registered) = FakeHotkeyApi::new(None);
         let (ops, events, active) = FakeOps::new();
         let mut hotkeys = HotkeyController::new(hotkey_api);
+        let mut method_hotkeys = HotkeyController::new(FakeHotkeyApi::new(None).0);
         let mut backend = BackendManager::new(ops);
         let config = Config {
             backend: Backend::Hook,
             toggle_hotkey: Some("Ctrl+Ctrl+V".into()),
             ..Default::default()
         };
-        let diagnostic = apply_services_with_diagnostic(&mut hotkeys, &mut backend, &config)
-            .unwrap()
-            .expect("invalid saved hotkey must surface a diagnostic");
+        let diagnostic = apply_services_with_diagnostic(
+            &mut hotkeys,
+            &mut method_hotkeys,
+            &mut backend,
+            &config,
+        )
+        .unwrap()
+        .expect("invalid saved hotkey must surface a diagnostic");
         assert!(diagnostic.contains("invalid"));
         assert!(diagnostic.contains("Ctrl+Ctrl+V"));
         assert!(!registered.get());
@@ -2366,13 +2512,15 @@ mod tests {
         let (hotkey_api, calls, _) = FakeHotkeyApi::new(Some("Alt+F8"));
         let (ops, events, active) = FakeOps::new();
         let mut hotkeys = HotkeyController::new(hotkey_api);
+        let mut method_hotkeys = HotkeyController::new(FakeHotkeyApi::new(None).0);
         let mut backend = BackendManager::new(ops);
         let config = Config {
             backend: Backend::Hook,
             toggle_hotkey: Some("Alt+F8".into()),
             ..Config::default()
         };
-        let error = apply_services(&mut hotkeys, &mut backend, &config).unwrap_err();
+        let error =
+            apply_services(&mut hotkeys, &mut method_hotkeys, &mut backend, &config).unwrap_err();
         assert!(error.contains("already registered"));
         assert!(events.borrow().is_empty(), "backend must not start");
         assert!(active.borrow().is_none());
@@ -2397,6 +2545,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             &exe,
@@ -2459,6 +2608,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             &exe(),
@@ -2499,6 +2649,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             &exe(),
@@ -2536,6 +2687,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             &exe(),
@@ -2570,6 +2722,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             &exe(),
@@ -2611,6 +2764,7 @@ mod tests {
         let outcome = restart_elevated_with_services(
             &mut instance,
             &mut fixture.hotkeys,
+            &mut fixture.method_hotkeys,
             &mut fixture.backend,
             &config,
             Path::new("notepad.exe"),

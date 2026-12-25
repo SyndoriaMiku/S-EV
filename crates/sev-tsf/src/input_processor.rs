@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use sev_config::{Backend, Config, is_excluded};
+use sev_config::{Backend, Config, InputMethod, is_excluded};
 use sev_core::WordBuffer;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_UNEXPECTED, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
@@ -73,6 +73,14 @@ pub struct TextService {
 }
 
 impl TextService {
+    pub fn set_method(&mut self, method: InputMethod) {
+        self.buffer.set_method(method);
+    }
+
+    pub fn method(&self) -> InputMethod {
+        self.buffer.method()
+    }
+
     /// Decides whether this key changes S-EV's composition. Non-letter keys are `End`
     /// (pass through after terminating the owned composition); Shift/CapsLock are `Pass`.
     pub fn classify(&self, input: KeyInput) -> KeyIntent {
@@ -90,8 +98,11 @@ impl TextService {
             };
         }
         match input.translated {
-            Some(c) if c.is_ascii_alphabetic() => {
-                if self.typed >= MAX_WORD_CHARS {
+            Some(c)
+                if c.is_ascii_alphabetic()
+                    || (self.method() == InputMethod::Vni && matches!(c, '1'..='9')) =>
+            {
+                if self.typed >= MAX_WORD_CHARS || !self.buffer.accepts(c) {
                     KeyIntent::End
                 } else {
                     KeyIntent::Letter(c)
@@ -939,8 +950,16 @@ fn key_test_phase(
         (None, Some(_)) => true,
         (None, None) => false,
     };
+    let method_changed = {
+        let mut service = lock_service(shared)?;
+        let changed = service.method() != config.input_method;
+        if changed {
+            service.set_method(config.input_method);
+        }
+        changed
+    };
     let has_composition = lock_service(shared)?.has_composition();
-    if context_changed && !has_composition {
+    if (context_changed || method_changed) && !has_composition {
         reset_local(shared);
     }
     if !active_now && !has_composition {
@@ -951,12 +970,13 @@ fn key_test_phase(
     } else {
         context.clone()
     };
-    let effective_translated = if !active_now || (context_changed && has_composition) {
-        None
-    } else {
-        translated
-    };
-    let intent = if has_composition && (context_changed || !active_now) {
+    let effective_translated =
+        if !active_now || ((context_changed || method_changed) && has_composition) {
+            None
+        } else {
+            translated
+        };
+    let intent = if has_composition && (context_changed || method_changed || !active_now) {
         KeyIntent::End
     } else if modifier_only {
         KeyIntent::Pass
@@ -1964,6 +1984,47 @@ mod tests {
     }
 
     #[test]
+    fn key_flow_handles_vni_digits_and_switching_method_ends_composition() {
+        let config_path = temp_config(&Config {
+            backend: Backend::Tsf,
+            input_method: InputMethod::Vni,
+            ..Default::default()
+        });
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        let fg = "notepad.exe";
+
+        assert!(type_char(&shared, &context, 'a', fg).as_bool());
+        assert!(type_char(&shared, &context, '1', fg).as_bool());
+        assert_eq!(state.borrow().text, "á");
+        assert!(state.borrow().composition_active);
+        assert!(type_char(&shared, &context, 'b', fg).as_bool());
+        assert_eq!(state.borrow().text, "a1b");
+        assert!(state.borrow().composition_active);
+
+        sev_config::save(
+            &config_path,
+            &Config {
+                backend: Backend::Tsf,
+                input_method: InputMethod::Telex,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (test, down) = press(&shared, &context, 0x58, Some('x'), false, fg);
+        assert!(test.as_bool(), "active composition needs OnKeyDown to end");
+        assert!(
+            !down.as_bool(),
+            "method switch ends composition and passes the key"
+        );
+        assert_eq!(state.borrow().text, "a1b");
+        assert!(!state.borrow().composition_active);
+        assert_eq!(state.borrow().end_calls, 1);
+        assert!(!lock_service(&shared).unwrap().has_composition());
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
     fn key_flow_reloads_config_without_reactivation() {
         let config_path = temp_config(&tsf_config());
         let shared = activated_shared(Some(config_path.clone()));
@@ -2021,6 +2082,8 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                toggle_method_hotkey: None,
+                input_method: InputMethod::Telex,
                 start_with_windows: false,
             },
         )
@@ -2329,6 +2392,8 @@ mod tests {
                 backend: Backend::Tsf,
                 excluded_apps: vec!["notepad.exe".into()],
                 toggle_hotkey: None,
+                toggle_method_hotkey: None,
+                input_method: InputMethod::Telex,
                 start_with_windows: false,
             },
         )
