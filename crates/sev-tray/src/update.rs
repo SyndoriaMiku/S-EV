@@ -21,6 +21,7 @@ use windows::core::{PCWSTR, w};
 const RELEASE_API: &str = "https://api.github.com/repos/SyndoriaMiku/S-EV/releases/latest";
 const USER_AGENT: &str = concat!("S-EV/", env!("CARGO_PKG_VERSION"));
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_HTTP_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
@@ -125,10 +126,12 @@ fn replacement_plan(
     };
     let exe_sha256 = hash_file(&exe)?;
     let dll_sha256 = hash_file(&dll)?;
-    let backup_dir = source_dir
-        .parent()
-        .ok_or_else(|| "Thiếu thư mục tạm cập nhật.".to_owned())?
-        .join("backup");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("Không lấy được thời gian cập nhật: {error}"))?
+        .as_millis();
+    let backup_dir =
+        destination_dir.join(format!(".sev-update-backup-{}-{nonce}", std::process::id()));
     let result_file = result_path(&destination_dir.join("sev-tray.exe"));
     Ok(ReplacementPlan {
         version: version.to_owned(),
@@ -296,6 +299,9 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
             if read == 0 {
                 break;
             }
+            if body.len().saturating_add(read as usize) > MAX_HTTP_BODY_BYTES {
+                return Err("Phản hồi cập nhật vượt quá giới hạn 128 MiB.".to_owned());
+            }
             body.extend_from_slice(&buffer[..read as usize]);
         }
         Ok(body)
@@ -395,9 +401,7 @@ fn extract_zip(zip: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_helper(plan: &ReplacementPlan) -> Result<(), String> {
-    let script_path = plan.source_dir.join("apply-update.ps1");
-    let script = r#"param([int]$ProcessId,[string]$Source,[string]$Dest,[string]$Backup,[string]$Result,[string]$Version,[string]$ExeHash,[string]$DllHash)
+const REPLACEMENT_HELPER: &str = r#"param([int]$ProcessId,[string]$Source,[string]$Dest,[string]$Backup,[string]$Result,[string]$Version,[string]$ExeHash,[string]$DllHash)
 $ErrorActionPreference = 'Stop'
 function Write-Result([bool]$Ok,[string]$Message,[string]$RecoveryDir) {
   $obj = @{ ok=$Ok; version=$Version; message=$Message; recovery_dir=$RecoveryDir }
@@ -411,21 +415,25 @@ while ((Get-Date) -lt $deadline -and (Get-Process -Id $ProcessId -ErrorAction Si
   Start-Sleep -Milliseconds 200
 }
 if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
-  Write-Result $false 'Tray process did not exit within 60 seconds.' $null
+  try { Write-Result $false 'Tray process did not exit within 60 seconds.' $null } catch {}
   exit 1
 }
 $newExe = Join-Path $Source 'sev-tray.exe'
 $newDll = Join-Path $Source 'sev_tsf.dll'
 $dstExe = Join-Path $Dest 'sev-tray.exe'
 $dstDll = Join-Path $Dest 'sev_tsf.dll'
-$backupExe = Join-Path $Backup 'sev-tray.exe'
-$backupDll = Join-Path $Backup 'sev_tsf.dll'
+$backupExe = Join-Path $Backup 'sev-tray.exe.copy'
+$backupDll = Join-Path $Backup 'sev_tsf.dll.copy'
+$oldExe = Join-Path $Backup 'sev-tray.exe.original'
+$oldDll = Join-Path $Backup 'sev_tsf.dll.original'
 $tmpExe = Join-Path $Dest '.sev-tray.exe.update.tmp'
 $tmpDll = Join-Path $Dest '.sev_tsf.dll.update.tmp'
+$exeMoved = $false
+$dllMoved = $false
 $rollbackErrors = @()
 try {
-  if (-not (Test-Path -LiteralPath $dstExe) -or -not (Test-Path -LiteralPath $dstDll)) { throw 'Installed EXE or DLL is missing.' }
-  if (-not (Test-Path -LiteralPath $newExe) -or -not (Test-Path -LiteralPath $newDll)) { throw 'Staged EXE or DLL is missing.' }
+  if (-not (Test-Path -LiteralPath $dstExe -PathType Leaf) -or -not (Test-Path -LiteralPath $dstDll -PathType Leaf)) { throw 'Installed EXE or DLL is missing.' }
+  if (-not (Test-Path -LiteralPath $newExe -PathType Leaf) -or -not (Test-Path -LiteralPath $newDll -PathType Leaf)) { throw 'Staged EXE or DLL is missing.' }
   New-Item -ItemType Directory -Force -Path $Backup | Out-Null
   Copy-Item -LiteralPath $dstExe -Destination $backupExe -Force -ErrorAction Stop
   Copy-Item -LiteralPath $dstDll -Destination $backupDll -Force -ErrorAction Stop
@@ -433,24 +441,40 @@ try {
   Copy-Item -LiteralPath $newDll -Destination $tmpDll -Force -ErrorAction Stop
   if ((Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExeHash.ToLowerInvariant()) { throw 'Staged EXE hash mismatch.' }
   if ((Get-FileHash -LiteralPath $tmpDll -Algorithm SHA256).Hash.ToLowerInvariant() -ne $DllHash.ToLowerInvariant()) { throw 'Staged DLL hash mismatch.' }
+  Move-Item -LiteralPath $dstExe -Destination $oldExe -Force -ErrorAction Stop
+  $exeMoved = $true
   Move-Item -LiteralPath $tmpExe -Destination $dstExe -Force -ErrorAction Stop
+  Move-Item -LiteralPath $dstDll -Destination $oldDll -Force -ErrorAction Stop
+  $dllMoved = $true
   Move-Item -LiteralPath $tmpDll -Destination $dstDll -Force -ErrorAction Stop
   if ((Get-FileHash -LiteralPath $dstExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExeHash.ToLowerInvariant()) { throw 'Installed EXE verification failed.' }
   if ((Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash.ToLowerInvariant() -ne $DllHash.ToLowerInvariant()) { throw 'Installed DLL verification failed.' }
-  Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null
   Write-Result $true '' $null
+  Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null
   Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue
   exit 0
 } catch {
   $failure = $_.Exception.Message
   Remove-Item -LiteralPath $tmpExe,$tmpDll -Force -ErrorAction SilentlyContinue
-  foreach ($pair in @(@($backupExe,$dstExe), @($backupDll,$dstDll))) {
-    if (Test-Path -LiteralPath $pair[0]) {
-      try { Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force -ErrorAction Stop }
-      catch { $rollbackErrors += $_.Exception.Message }
+  if ($exeMoved) {
+    try {
+      if (Test-Path -LiteralPath $dstExe) { Remove-Item -LiteralPath $dstExe -Force -ErrorAction Stop }
+      Move-Item -LiteralPath $oldExe -Destination $dstExe -Force -ErrorAction Stop
+    } catch {
+      try { Copy-Item -LiteralPath $backupExe -Destination $dstExe -Force -ErrorAction Stop }
+      catch { $rollbackErrors += "EXE restore: $($_.Exception.Message)" }
     }
   }
-  if ($rollbackErrors.Count -eq 0) {
+  if ($dllMoved) {
+    try {
+      if (Test-Path -LiteralPath $dstDll) { Remove-Item -LiteralPath $dstDll -Force -ErrorAction Stop }
+      Move-Item -LiteralPath $oldDll -Destination $dstDll -Force -ErrorAction Stop
+    } catch {
+      try { Copy-Item -LiteralPath $backupDll -Destination $dstDll -Force -ErrorAction Stop }
+      catch { $rollbackErrors += "DLL restore: $($_.Exception.Message)" }
+    }
+  }
+  if ($rollbackErrors.Count -eq 0 -and (Test-Path -LiteralPath $dstExe -PathType Leaf)) {
     try { Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null }
     catch { $rollbackErrors += "Could not relaunch restored tray: $($_.Exception.Message)" }
   }
@@ -461,6 +485,14 @@ try {
   exit 1
 }
 "#;
+
+fn replacement_helper_script() -> &'static str {
+    REPLACEMENT_HELPER
+}
+
+fn spawn_helper(plan: &ReplacementPlan) -> Result<(), String> {
+    let script_path = plan.source_dir.join("apply-update.ps1");
+    let script = replacement_helper_script();
     std::fs::write(&script_path, script)
         .map_err(|err| format!("Không ghi được script cập nhật: {err}"))?;
     Command::new("powershell.exe")
@@ -628,7 +660,7 @@ mod tests {
         assert_eq!(plan.exe_sha256, sha256_hex(b"exe"));
         assert_eq!(plan.dll_sha256, sha256_hex(b"dll"));
         assert!(plan.result_file.starts_with(std::env::temp_dir()));
-        assert!(plan.backup_dir.starts_with(dir.parent().unwrap()));
+        assert!(plan.backup_dir.starts_with(&destination));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -655,6 +687,17 @@ mod tests {
                 .any(|pair| pair == ["-Result", r"C:\temp\sev.result"])
         );
         assert!(args.windows(2).any(|pair| pair == ["-ProcessId", "42"]));
+    }
+
+    #[test]
+    fn replacement_helper_verifies_pair_and_rolls_back_on_any_failure() {
+        let script = replacement_helper_script();
+        assert!(script.contains("Get-FileHash -LiteralPath $dstExe"));
+        assert!(script.contains("Get-FileHash -LiteralPath $dstDll"));
+        assert!(script.contains("Copy-Item -LiteralPath $backupExe -Destination $dstExe"));
+        assert!(script.contains("Copy-Item -LiteralPath $backupDll -Destination $dstDll"));
+        assert!(script.contains("Write-Result $false"));
+        assert!(script.contains("Rollback/relaunch failed"));
     }
 
     #[test]
