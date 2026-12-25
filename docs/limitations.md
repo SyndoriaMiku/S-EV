@@ -66,6 +66,16 @@ Verification already performed:
   the foreground even when another app was active, and hides it when clicking
   outside or pressing Esc. Double-click still restores the normal settings
   window in the taskbar.
+- Updater follow-up requires the GitHub ZIP SHA-256, stages and hashes both
+  binaries, backs up the installed pair on the same volume, and rolls back on
+  replacement failure. The detached helper writes a one-time result consumed by
+  the next tray start. A disposable-install check verified a new pair installs
+  and a forced DLL move failure restores the old EXE/DLL pair.
+- Support export creates a local ZIP with exactly one allowlisted, sanitized
+  report; it is never uploaded. Automated tests check private-field exclusion,
+  Windows metadata, and archive contents. The About button was not clicked
+  manually end-to-end; archive creation and helper operations were exercised
+  independently.
 
 ## Hook backend (`backend: "hook"`)
 

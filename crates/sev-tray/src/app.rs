@@ -25,6 +25,7 @@ use crate::settings::{
 use crate::single_instance::{
     InstanceBackend, RestartOutcome, SingleInstance, TrayInstance, WindowsInstanceBackend,
 };
+use crate::support::{self, BundleResult};
 use crate::tsf_admin::{self, SystemTsfAdmin, TsfAdminAction, TsfAdminOps, TsfState};
 use crate::update::{self, UpdateOutcome};
 
@@ -941,6 +942,7 @@ struct TrayApp {
     update_rx: Option<Receiver<UpdateOutcome>>,
     update_message: Option<String>,
     update_error: bool,
+    support_rx: Option<Receiver<Result<BundleResult, String>>>,
     error: Option<String>,
     status: Option<String>,
 }
@@ -1254,6 +1256,68 @@ impl TrayApp {
                     PickerOutcome::Cancelled => {}
                     PickerOutcome::Failed(message) => self.error = Some(message),
                 }
+            }
+        }
+    }
+
+    fn start_support_bundle(&mut self) {
+        if self.support_rx.is_some() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let exe = self.exe.clone();
+        let config = self.controller.config().clone();
+        let tsf = self.tsf_state;
+        let error = self.error.clone();
+        let status = self.status.clone();
+        self.support_rx = Some(receiver);
+        self.error = None;
+        self.status = Some("Đang tạo gói hỗ trợ...".to_owned());
+        std::thread::spawn(move || {
+            let result = support::run(&exe, &config, tsf, error.as_deref(), status.as_deref());
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_support_bundle(&mut self) {
+        let received = match self.support_rx.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match received {
+            None => {}
+            Some(None) => {
+                self.support_rx = None;
+                self.error = Some("Tiến trình tạo gói hỗ trợ đã dừng bất thường.".to_owned());
+                self.status = None;
+            }
+            Some(Some(Ok(bundle))) => {
+                self.support_rx = None;
+                self.error = None;
+                self.status = Some(if bundle.folder_opened {
+                    format!(
+                        "Đã tạo gói hỗ trợ {} và mở thư mục chứa file.",
+                        bundle
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    )
+                } else {
+                    format!(
+                        "Đã tạo gói hỗ trợ: {} (không mở được Explorer).",
+                        bundle.path.display()
+                    )
+                });
+            }
+            Some(Some(Err(error))) => {
+                self.support_rx = None;
+                self.error = Some(error);
+                self.status = None;
             }
         }
     }
@@ -1614,8 +1678,10 @@ impl TrayApp {
         let mut tsf_action = None;
         let mut start_picker = false;
         let mut start_update = false;
+        let mut start_support = false;
         let picking = self.picker_rx.is_some();
         let updating = self.update_rx.is_some();
+        let creating_support = self.support_rx.is_some();
         {
             let Self {
                 controller,
@@ -2078,6 +2144,21 @@ impl TrayApp {
                                             ),
                                         );
                                     }
+                                    ui.add_space(10.0);
+                                    let support_label = if creating_support {
+                                        "Đang tạo gói hỗ trợ..."
+                                    } else {
+                                        "Tạo gói hỗ trợ"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !creating_support,
+                                            secondary_button(support_label),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_support = true;
+                                    }
                                 });
                             }
                         });
@@ -2088,6 +2169,9 @@ impl TrayApp {
         }
         if start_update {
             self.start_update();
+        }
+        if start_support {
+            self.start_support_bundle();
         }
         if save {
             self.save_draft();
@@ -2108,6 +2192,7 @@ impl eframe::App for TrayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_picker();
         self.poll_update(ctx);
+        self.poll_support_bundle();
         self.handle_tray_events(ctx);
         self.handle_hotkey_events();
         if self.focus_delay > 0 {
@@ -2216,6 +2301,7 @@ pub fn run() -> Result<(), String> {
         update_rx: None,
         update_message: None,
         update_error: false,
+        support_rx: None,
         error: None,
         status: None,
     };
@@ -2238,6 +2324,18 @@ pub fn run() -> Result<(), String> {
     }
     if let Some(notice) = app.backend.take_notice() {
         app.status = Some(notice);
+    }
+    match update::take_result(&app.exe) {
+        Ok(Some(result)) => {
+            let (notice, is_error) = update::result_notice(&result);
+            if is_error {
+                app.error = Some(notice);
+            } else {
+                app.status = Some(notice);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => app.error = Some(error),
     }
 
     let options = eframe::NativeOptions {
