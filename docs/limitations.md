@@ -1,6 +1,6 @@
 # S-EV Limitations and Open Verification Items
 
-Updated: 2026-12-24. This document records known platform limits, design
+Updated: 2026-12-25. This document records known platform limits, design
 constraints, and manual checks that remain. Nothing here claims end-to-end
 support for an app/backend combination that was not manually exercised.
 
@@ -10,10 +10,12 @@ Verification already performed:
   TSF text service) verified machine-wide HKLM registration, TIP activation in
   ordinary and elevated Notepad, and elevated unregistration. Only activation
   was observed; the probe never read or wrote keyboard text.
-- Automated workspace tests cover pure Telex/engine logic, config, Hook
-  decision/delivery logic, TSF COM state/registration logic with fakes, and
-  tray backend/hotkey/settings/single-instance logic. They do not inject keys
-  into user apps, write HKLM, show UAC, or load the DLL into real TSF clients.
+- Automated workspace tests cover Telex and VNI engine/config behavior, Hook
+  method-aware key decisions, TSF COM state/registration logic with fakes,
+  and tray backend/hotkey/settings/single-instance logic. They do not inject
+  keys into user apps, write HKLM, show UAC, or load the DLL into real TSF
+  clients. VNI Hook/TSF end-to-end typing and the physical global method hotkey
+  still need manual verification.
 - Task 7 verified the release x64 `sev-tray.exe` and `sev_tsf.dll` are x64 PE
   files and that `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` pass.

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use sev_config::{
-    Backend, Config, ConfigError, config_path, is_excluded, load, normalize_exclusion, save,
+    Backend, Config, ConfigError, InputMethod, config_path, is_excluded, load, normalize_exclusion,
+    save,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -42,7 +43,9 @@ fn partial_config_fills_defaults_and_empty_hotkey_is_none() {
     let result = load(&path);
     assert!(!result.config.enabled);
     assert_eq!(result.config.backend, Backend::Hook);
+    assert_eq!(result.config.input_method, InputMethod::Telex);
     assert_eq!(result.config.toggle_hotkey, None);
+    assert_eq!(result.config.toggle_method_hotkey, None);
     assert_eq!(result.diagnostic, None);
 }
 
@@ -58,8 +61,10 @@ fn round_trip_preserves_values_with_normalized_exclusions() {
     let config = Config {
         enabled: false,
         backend: Backend::Tsf,
+        input_method: InputMethod::Vni,
         excluded_apps: vec!["  Code.EXE ".into(), "devenv.exe".into()],
         toggle_hotkey: Some("Ctrl+Shift+V".into()),
+        toggle_method_hotkey: Some("Alt+F8".into()),
         start_with_windows: false,
     };
     save(&path, &config).unwrap();

@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use sev_config::Config;
+use sev_config::{Config, InputMethod};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -474,7 +474,9 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
                 hook.flags.0 & LLKHF_ALTDOWN.0 != 0,
             );
             let modifier_held = modifier_state.chord();
-            let active = telex_active_now(window);
+            let active_method = active_method_now(window);
+            let active = active_method.is_some();
+            let method = active_method.unwrap_or(InputMethod::Telex);
             let (translated, reliable) = if key_up || modifier_held || !active {
                 (None, true)
             } else {
@@ -488,6 +490,7 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
                 chord: modifier_held,
                 foreground_changed,
                 active: active && reliable,
+                method,
             };
             decide_key(&mut state.engine, &mut SendInputSink, &event)
         },
@@ -497,21 +500,17 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
     step == Step::Swallow
 }
 
-/// Snapshot-based activity check that never waits. Busy shared state counts as inactive.
-fn telex_active_now(window: isize) -> bool {
-    let Ok(requests) = REQUESTS.try_lock() else {
-        return false;
-    };
-    let Some(requests) = requests.as_ref() else {
-        return false;
-    };
-    let Ok(config) = CONFIG.try_lock() else {
-        return false;
-    };
-    let Some(config) = config.as_ref() else {
-        return false;
-    };
-    telex_active(&SLOT, requests, config, window, Instant::now())
+/// Snapshot-based activity/method check that never waits. Busy shared state counts as inactive.
+fn active_method_now(window: isize) -> Option<InputMethod> {
+    let requests = REQUESTS.try_lock().ok()?;
+    let requests = requests.as_ref()?;
+    let config = CONFIG.try_lock().ok()?;
+    let config = config.as_ref()?;
+    if telex_active(&SLOT, requests, config, window, Instant::now()) {
+        config.try_read().ok().map(|config| config.input_method)
+    } else {
+        None
+    }
 }
 
 unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

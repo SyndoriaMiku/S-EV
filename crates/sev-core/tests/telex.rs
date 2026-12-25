@@ -1,4 +1,4 @@
-use sev_core::{WordBuffer, is_boundary, transform};
+use sev_core::{InputMethod, WordBuffer, is_boundary, transform, transform_with};
 
 fn check(cases: &[(&str, &str)]) {
     let fails: Vec<String> = cases
@@ -215,4 +215,100 @@ fn boundary_keys_never_enter_raw() {
     for c in ['a', 'Z', 'w'] {
         assert!(!is_boundary(c), "{c:?} is a letter, not a boundary");
     }
+}
+
+fn check_vni(cases: &[(&str, &str)]) {
+    let fails: Vec<String> = cases
+        .iter()
+        .filter_map(|(raw, want)| {
+            let got = transform_with(raw, InputMethod::Vni);
+            (got != *want).then(|| format!("{raw:?}: want {want:?}, got {got:?}"))
+        })
+        .collect();
+    assert!(fails.is_empty(), "mismatches:\n{}", fails.join("\n"));
+}
+
+#[test]
+fn vni_tones_shapes_and_flexible_order() {
+    check_vni(&[
+        ("a1", "á"),
+        ("a2", "à"),
+        ("a3", "ả"),
+        ("a4", "ã"),
+        ("a5", "ạ"),
+        ("a6", "â"),
+        ("e6", "ê"),
+        ("o6", "ô"),
+        ("o7", "ơ"),
+        ("u7", "ư"),
+        ("a8", "ă"),
+        ("d9", "đ"),
+        ("a61", "ấ"),
+        ("a16", "ấ"),
+        ("tie6ng1", "tiếng"),
+        ("tie61ng", "tiếng"),
+        ("thu7o7ng2", "thường"),
+        ("thuong72", "thường"),
+        ("d9i", "đi"),
+        ("di9", "đi"),
+        ("hoa2", "hòa"),
+        ("thuy1", "thúy"),
+        ("khoe3", "khỏe"),
+        ("d9oan5", "đoạn"),
+        ("toan1", "toán"),
+        ("huynh2", "huỳnh"),
+        ("o71", "ớ"),
+        ("o17", "ớ"),
+        ("a81", "ắ"),
+        ("a18", "ắ"),
+        ("u7o7", "ươ"),
+        ("uo7", "uơ"),
+        ("u7o", "ưo"),
+        ("D9", "Đ"),
+        ("A61", "Ấ"),
+        ("O71", "Ớ"),
+        ("A81", "Ắ"),
+        ("tie6ng1", "tiếng"),
+        ("TIE61NG", "TIẾNG"),
+    ]);
+}
+
+#[test]
+fn vni_repeated_keys_cancel_and_replace() {
+    check_vni(&[
+        ("a11", "a1"),
+        ("a12", "à"),
+        ("a66", "a6"),
+        ("o77", "o7"),
+        ("u77", "u7"),
+        ("a88", "a8"),
+        ("d99", "d9"),
+        ("a55", "a5"),
+    ]);
+}
+
+#[test]
+fn vni_invalid_digits_end_the_word_and_type_literally() {
+    check_vni(&[
+        ("a1b", "a1b"),
+        ("a5b", "a5b"),
+        ("2026", "2026"),
+        ("v1", "v1"),
+        ("a51", "á"),
+        ("a10", "a10"),
+    ]);
+    let mut wb = WordBuffer::new(InputMethod::Vni);
+    for c in "a1".chars() {
+        wb.push(c);
+    }
+    assert_eq!(wb.push('b'), "a1b");
+    let mut wb = WordBuffer::new(InputMethod::Vni);
+    for c in "a5".chars() {
+        wb.push(c);
+    }
+    let result = wb.push_key('1');
+    assert_eq!(result.display, "á");
+    assert!(result.consumed);
+    assert_eq!(wb.push('0'), "");
+    assert_eq!(wb.push('x'), "x");
 }

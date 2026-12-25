@@ -16,14 +16,16 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
-    HC_ACTION, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DispatchMessageW, GA_ROOT, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{PWSTR, w};
 
@@ -234,6 +236,20 @@ unsafe fn destroy_highlight() {
     }
 }
 
+/// Resolves the top-level window under `point` to its process executable name.
+/// `Ok(None)` means the window belongs to S-EV and the picker should stay armed.
+unsafe fn resolve_point(point: POINT) -> Result<Option<String>, String> {
+    // SAFETY: point is a valid screen coordinate.
+    let target = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) };
+    // SAFETY: target may be null; GetAncestor handles null by returning null.
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    match process_name(root) {
+        Some((pid, _)) if pid == unsafe { GetCurrentProcessId() } => Ok(None),
+        Some((_, name)) => Ok(Some(name)),
+        None => Err("Không lấy được tên tiến trình.".to_owned()),
+    }
+}
+
 fn finish(outcome: PickerOutcome) -> LRESULT {
     // SAFETY: clearing/hiding the overlay window from the picker thread.
     unsafe { clear_highlight() };
@@ -261,27 +277,19 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     if message == WM_LBUTTONUP {
+        // SAFETY: hide the border first so releasing over it still selects the window underneath.
+        unsafe { clear_highlight() };
         // SAFETY: HC_ACTION mouse hook lparam points to MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let point = POINT {
             x: info.pt.x,
             y: info.pt.y,
         };
-        // SAFETY: point is a valid screen coordinate.
-        let target = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) };
-        // SAFETY: target may be null; GetAncestor handles null by returning null.
-        let root = unsafe { GetAncestor(target, GA_ROOT) };
-        match process_name(root) {
+        match unsafe { resolve_point(point) } {
             // Releasing on S-EV itself keeps the picker armed for the next click.
-            Some((pid, _)) if pid == unsafe { GetCurrentProcessId() } => {
-                unsafe { clear_highlight() };
-            }
-            Some((_, name)) => return finish(PickerOutcome::Picked(name)),
-            None => {
-                return finish(PickerOutcome::Failed(
-                    "Không lấy được tên tiến trình.".to_owned(),
-                ));
-            }
+            Ok(None) => {}
+            Ok(Some(name)) => return finish(PickerOutcome::Picked(name)),
+            Err(message) => return finish(PickerOutcome::Failed(message)),
         }
     }
     if message == WM_RBUTTONDOWN {
@@ -297,7 +305,11 @@ pub fn start() -> Receiver<PickerOutcome> {
     if let Ok(mut slot) = RESULT.lock() {
         *slot = Some(sender);
     }
+    let (ready_sender, ready_receiver) = channel();
     std::thread::spawn(move || {
+        let mut message = MSG::default();
+        // SAFETY: creates this thread's message queue without consuming a message.
+        let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
         let hook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_callback), None, 0) } {
             Ok(hook) => hook,
             Err(error) => {
@@ -308,12 +320,26 @@ pub fn start() -> Receiver<PickerOutcome> {
                         )));
                     }
                 }
+                let _ = ready_sender.send(());
                 return;
             }
         };
-        let mut message = MSG::default();
-        // SAFETY: creates this thread's message queue without consuming a message.
-        let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+        let _ = ready_sender.send(());
+        // The button may have been released while the hook was being installed; resolve it now.
+        if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) }.is_ok() {
+                match unsafe { resolve_point(point) } {
+                    Ok(Some(name)) => {
+                        finish(PickerOutcome::Picked(name));
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        finish(PickerOutcome::Failed(message));
+                    }
+                }
+            }
+        }
         loop {
             // SAFETY: this thread owns its message queue.
             let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -336,5 +362,6 @@ pub fn start() -> Receiver<PickerOutcome> {
             }
         }
     });
+    let _ = ready_receiver.recv();
     receiver
 }
