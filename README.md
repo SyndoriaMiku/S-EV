@@ -55,9 +55,15 @@ toggle hotkeys, and portable configuration stored in `sev.json` beside
   `Run` entry with `--silent`.
 - **Portable configuration**: `sev.json` lives beside `sev-tray.exe`; saves
   keep the previous file as `sev.json.bak`.
-- **Built-in update**: **Thông tin** shows the version and a **Cập nhật phiên
-  bản** button that checks the latest GitHub Release, downloads its portable
-  zip, and replaces the local `sev-tray.exe` and `sev_tsf.dll`.
+- **Built-in update**: **Thông tin** checks the latest GitHub Release and
+  requires a matching SHA-256 digest before staging the ZIP. A detached helper
+  backs up both binaries, verifies both replacements, rolls back the pair on
+  failure, and reports the result after the tray restarts.
+- **Support bundle**: **Thông tin** creates `S-EV-support-<timestamp>.zip`
+  beside `sev-tray.exe` and opens its folder. It contains one text report with
+  selected app/Windows/backend/TSF status and sanitized recent errors/status;
+  it does not include typed text, `sev.json`, excluded app names, or hotkey
+  values. The ZIP is not uploaded.
 
 ## Files
 
@@ -129,7 +135,8 @@ so do not move the DLL while it is registered.
   one-time `setting.tree` import.
 - **Hệ thống** - start with Windows, TSF registration/unregistration, open
   Windows keyboard settings, and restart Hook tray as Administrator.
-- **Thông tin** - software name, version, and GitHub Release update.
+- **Thông tin** - software name/version, verified GitHub Release update, and
+  local privacy-safe support bundle export.
 
 ## Configuration
 

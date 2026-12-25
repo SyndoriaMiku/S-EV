@@ -275,7 +275,7 @@ mod tests {
 
         for field in [
             "S-EV",
-            "0.2.0",
+            env!("CARGO_PKG_VERSION"),
             "Windows 11",
             "26100",
             "x86_64",
