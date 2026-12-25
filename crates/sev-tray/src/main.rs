@@ -7,6 +7,7 @@ mod picker;
 mod settings;
 mod single_instance;
 mod startup;
+mod support;
 mod tsf_admin;
 mod update;
 
