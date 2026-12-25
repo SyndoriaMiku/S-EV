@@ -116,19 +116,65 @@ fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
-fn os_summary() -> Result<OsSummary, String> {
-    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
-
-    let mut version = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
+fn registry_string(name: &str) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
     };
-    // SAFETY: version has its required size set and is writable for the API.
-    unsafe { GetVersionExW(&mut version) }
-        .map_err(|error| format!("Không đọc được phiên bản Windows: {error}"))?;
+    use windows::core::{PCWSTR, w};
+
+    let value: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut buffer = vec![0u16; 512];
+    let mut bytes = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: NUL-terminated static subkey and live value/buffer pointers remain valid for the call.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return None;
+    }
+    let length = (bytes as usize / std::mem::size_of::<u16>()).min(buffer.len());
+    Some(
+        String::from_utf16_lossy(&buffer[..length])
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
+}
+
+fn os_summary() -> Result<OsSummary, String> {
+    let build = registry_string("CurrentBuildNumber")
+        .or_else(|| registry_string("CurrentBuild"))
+        .ok_or_else(|| "Không đọc được build Windows từ registry.".to_owned())?;
+    let build_number = build.parse::<u32>().unwrap_or_default();
+    let product = registry_string("ProductName").unwrap_or_else(|| "Windows".to_owned());
+    let edition = product
+        .strip_prefix("Windows 10")
+        .or_else(|| product.strip_prefix("Windows 11"))
+        .unwrap_or(&product)
+        .trim();
+    let release = registry_string("DisplayVersion")
+        .or_else(|| registry_string("ReleaseId"))
+        .unwrap_or_default();
+    let windows_name = if build_number >= 22_000 {
+        "Windows 11"
+    } else {
+        "Windows 10"
+    };
     Ok(OsSummary {
-        version: format!("{}.{}", version.dwMajorVersion, version.dwMinorVersion),
-        build: version.dwBuildNumber.to_string(),
+        version: [windows_name, edition, release.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        build,
         architecture: std::env::consts::ARCH.to_owned(),
     })
 }
@@ -240,6 +286,19 @@ pub fn run(
 mod tests {
     use super::*;
     use sev_config::{Backend, InputMethod};
+
+    #[test]
+    fn os_summary_reports_actual_windows_10_or_11_build_not_compatibility_version() {
+        let summary = os_summary().unwrap();
+        assert!(
+            summary.version.starts_with("Windows 10") || summary.version.starts_with("Windows 11"),
+            "unexpected Windows version: {summary:?}"
+        );
+        assert_ne!(
+            summary.build, "9200",
+            "6.2 is the legacy compatibility version"
+        );
+    }
 
     #[test]
     fn os_summary_reads_windows_version_and_architecture() {
