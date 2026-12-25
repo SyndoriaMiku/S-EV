@@ -2339,6 +2339,7 @@ pub fn run() -> Result<(), String> {
     }
 
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("S-EV Bộ gõ Tiếng Việt")
             .with_inner_size([920.0, 700.0])
