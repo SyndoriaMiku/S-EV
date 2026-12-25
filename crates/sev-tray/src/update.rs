@@ -474,13 +474,18 @@ try {
       catch { $rollbackErrors += "DLL restore: $($_.Exception.Message)" }
     }
   }
+  $recovery = if ($rollbackErrors.Count -gt 0) { $Backup } else { $null }
+  $message = if ($rollbackErrors.Count -gt 0) { "$failure Rollback failed: $($rollbackErrors -join '; ')" } else { $failure }
+  try { Write-Result $false $message $recovery } catch {}
   if ($rollbackErrors.Count -eq 0 -and (Test-Path -LiteralPath $dstExe -PathType Leaf)) {
     try { Start-Process -FilePath $dstExe -WorkingDirectory $Dest -ErrorAction Stop | Out-Null }
-    catch { $rollbackErrors += "Could not relaunch restored tray: $($_.Exception.Message)" }
+    catch {
+      $recovery = $Backup
+      $message = "$failure Restored pair could not relaunch: $($_.Exception.Message)"
+      try { Write-Result $false $message $recovery } catch {}
+      $rollbackErrors += $_.Exception.Message
+    }
   }
-  $recovery = if ($rollbackErrors.Count -gt 0) { $Backup } else { $null }
-  $message = if ($rollbackErrors.Count -gt 0) { "$failure Rollback/relaunch failed: $($rollbackErrors -join '; ')" } else { $failure }
-  try { Write-Result $false $message $recovery } catch {}
   if ($rollbackErrors.Count -eq 0) { Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue }
   exit 1
 }
@@ -697,7 +702,15 @@ mod tests {
         assert!(script.contains("Copy-Item -LiteralPath $backupExe -Destination $dstExe"));
         assert!(script.contains("Copy-Item -LiteralPath $backupDll -Destination $dstDll"));
         assert!(script.contains("Write-Result $false"));
-        assert!(script.contains("Rollback/relaunch failed"));
+        assert!(script.contains("Rollback failed"));
+        let failure_path = script.split("$failure =").nth(1).unwrap();
+        assert!(
+            failure_path.find("Write-Result $false").unwrap()
+                < failure_path
+                    .find("Start-Process -FilePath $dstExe")
+                    .unwrap(),
+            "write the failure result before relaunch so the new tray cannot race past it"
+        );
     }
 
     #[test]

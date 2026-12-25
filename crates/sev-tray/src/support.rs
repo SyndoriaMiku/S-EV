@@ -63,6 +63,16 @@ pub fn report(
 }
 
 fn sanitize_field(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("hotkey") {
+        return "hotkey-related error (details redacted)".to_owned();
+    }
+    if lower.contains("invalid excluded app name") {
+        return "invalid app exclusion (details redacted)".to_owned();
+    }
+    if value.starts_with("Đã chọn ") {
+        return "Đã chọn ứng dụng để loại trừ.".to_owned();
+    }
     let end = value
         .char_indices()
         .find_map(|(index, _ch)| {
@@ -258,7 +268,7 @@ mod tests {
             excluded_apps: vec!["private-app-secret.exe".to_owned()],
             ..Config::default()
         };
-        let report = report(
+        let safe_report = report(
             &config,
             TsfState {
                 registered: true,
@@ -289,7 +299,10 @@ mod tests {
             "TSF not enabled",
             "cannot load",
         ] {
-            assert!(report.contains(field), "report missing {field:?}: {report}");
+            assert!(
+                safe_report.contains(field),
+                "report missing {field:?}: {safe_report}"
+            );
         }
         for private in [
             "SecretHotkey",
@@ -302,8 +315,8 @@ mod tests {
             "sev.json",
         ] {
             assert!(
-                !report.contains(private),
-                "report leaked {private:?}: {report}"
+                !safe_report.contains(private),
+                "report leaked {private:?}: {safe_report}"
             );
         }
     }
@@ -321,6 +334,39 @@ mod tests {
         assert_ne!(second, third);
         assert!(std::fs::metadata(first).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn report_redacts_dynamic_picker_name_and_hotkey_error_value() {
+        let safe_report = report(
+            &Config::default(),
+            TsfState::default(),
+            Some("unsupported hotkey key: SecretHotkeyValue"),
+            Some("Đã chọn private-window-title. Bấm Thêm để xác nhận."),
+            &OsSummary {
+                version: "Windows 11".into(),
+                build: "26100".into(),
+                architecture: "x86_64".into(),
+            },
+        );
+        assert!(safe_report.contains("hotkey-related error (details redacted)"));
+        assert!(safe_report.contains("Đã chọn ứng dụng để loại trừ."));
+        assert!(!safe_report.contains("SecretHotkeyValue"));
+        assert!(!safe_report.contains("private-window-title"));
+
+        let exclusion_report = report(
+            &Config::default(),
+            TsfState::default(),
+            Some("invalid excluded app name: private-window-title"),
+            None,
+            &OsSummary {
+                version: "Windows 11".into(),
+                build: "26100".into(),
+                architecture: "x86_64".into(),
+            },
+        );
+        assert!(exclusion_report.contains("invalid app exclusion (details redacted)"));
+        assert!(!exclusion_report.contains("private-window-title"));
     }
 
     #[test]
