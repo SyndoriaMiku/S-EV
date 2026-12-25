@@ -632,6 +632,23 @@ impl SettingsController {
         Ok(config)
     }
 
+    /// Changes only the saved input method; unsaved draft edits are preserved.
+    pub fn set_input_method<F>(
+        &mut self,
+        draft: &mut SettingsDraft,
+        method: InputMethod,
+        apply: F,
+    ) -> Result<Config, SettingsError>
+    where
+        F: FnMut(&Config) -> Result<(), String>,
+    {
+        let mut candidate = self.config.clone();
+        candidate.input_method = method;
+        let config = self.commit_candidate(candidate, apply)?;
+        draft.input_method = config.input_method;
+        Ok(config)
+    }
+
     /// Toggles only the saved input method; unsaved draft edits are preserved.
     pub fn toggle_input_method<F>(
         &mut self,
@@ -641,14 +658,11 @@ impl SettingsController {
     where
         F: FnMut(&Config) -> Result<(), String>,
     {
-        let mut candidate = self.config.clone();
-        candidate.input_method = match candidate.input_method {
+        let next = match self.config.input_method {
             InputMethod::Telex => InputMethod::Vni,
             InputMethod::Vni => InputMethod::Telex,
         };
-        let config = self.commit_candidate(candidate, apply)?;
-        draft.input_method = config.input_method;
-        Ok(config)
+        self.set_input_method(draft, next, apply)
     }
 }
 
@@ -1351,6 +1365,30 @@ mod tests {
         assert_eq!(draft.toggle_method_hotkey, "F8");
         assert_eq!(draft.excluded_apps, ["code.exe"]);
         assert_eq!(draft.new_exclusion, "vim.exe");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn setting_method_preserves_unsaved_draft_edits() {
+        let dir = test_dir("method_preserves_draft");
+        let path = dir.join("sev.json");
+        let (mut controller, mut draft, _) = SettingsController::open(path.clone());
+        draft.backend = Backend::Tsf;
+        draft.toggle_hotkey = "Alt+F8".into();
+        draft.excluded_apps = vec!["code.exe".into()];
+
+        let saved = controller
+            .set_input_method(&mut draft, InputMethod::Vni, |_| Ok(()))
+            .unwrap();
+        assert_eq!(saved.input_method, InputMethod::Vni);
+        assert_eq!(
+            sev_config::load(&path).config.input_method,
+            InputMethod::Vni
+        );
+        assert_eq!(draft.input_method, InputMethod::Vni);
+        assert_eq!(draft.backend, Backend::Tsf);
+        assert_eq!(draft.toggle_hotkey, "Alt+F8");
+        assert_eq!(draft.excluded_apps, ["code.exe"]);
         let _ = fs::remove_dir_all(dir);
     }
 

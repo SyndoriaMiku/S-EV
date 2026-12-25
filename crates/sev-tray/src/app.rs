@@ -1569,10 +1569,29 @@ impl TrayApp {
             self.update_tooltip(&config);
         }
         if let Some(method) = set_method {
-            let mut next = SettingsDraft::from_config(self.controller.config());
-            next.input_method = method;
-            let saved = self.commit(&next);
-            let config = saved.unwrap_or_else(|| self.controller.config().clone());
+            let outcome = self
+                .controller
+                .set_input_method(&mut self.draft, method, |config| {
+                    apply_services(
+                        &mut self.hotkeys,
+                        &mut self.method_hotkeys,
+                        &mut self.backend,
+                        config,
+                    )
+                });
+            match outcome {
+                Ok(config) => {
+                    self.error = None;
+                    self.status = Some(format!(
+                        "Đã chuyển kiểu gõ sang {}",
+                        config.input_method.label()
+                    ));
+                }
+                Err(err) => {
+                    self.error = Some(err.to_string());
+                }
+            }
+            let config = self.controller.config().clone();
             self.update_tooltip(&config);
         }
         if let Some(section) = open_section {
