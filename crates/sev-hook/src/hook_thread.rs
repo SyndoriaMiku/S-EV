@@ -211,10 +211,44 @@ impl<H: Copy> HookWatchdog<H> {
     }
 }
 
+const KEY_BOUNCE_WINDOW: Duration = Duration::from_millis(30);
+
+struct KeyDebounce {
+    released_at: [Option<Instant>; 256],
+}
+
+impl Default for KeyDebounce {
+    fn default() -> Self {
+        Self {
+            released_at: [None; 256],
+        }
+    }
+}
+
+impl KeyDebounce {
+    fn note_release(&mut self, vk: u32, now: Instant) {
+        if let Some(slot) = self.released_at.get_mut(vk as usize) {
+            *slot = Some(now);
+        }
+    }
+
+    fn is_bounce_down(&self, vk: u32, now: Instant) -> bool {
+        self.released_at
+            .get(vk as usize)
+            .and_then(|released| *released)
+            .is_some_and(|released| now.duration_since(released) < KEY_BOUNCE_WINDOW)
+    }
+
+    fn reset(&mut self) {
+        self.released_at = [None; 256];
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     engine: Engine,
     last_window: Option<isize>,
+    bounce: KeyDebounce,
 }
 
 /// Serializes controllers because low-level hooks and callback state are process-global.
@@ -412,6 +446,7 @@ fn hook_thread(
     if let Ok(mut state) = ENGINE.lock() {
         state.engine.reset();
         state.last_window = None;
+        state.bounce.reset();
     }
 }
 
@@ -459,10 +494,22 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
         |state| {
             state.engine.reset();
             state.last_window = None;
+            state.bounce.reset();
         },
         |state| {
             let foreground_changed = state.last_window != Some(window);
             state.last_window = Some(window);
+            if foreground_changed {
+                state.bounce.reset();
+            }
+            let now = Instant::now();
+            if origin == Origin::Physical {
+                if key_up {
+                    state.bounce.note_release(hook.vkCode, now);
+                } else if state.bounce.is_bounce_down(hook.vkCode, now) {
+                    return Step::Swallow;
+                }
+            }
 
             let modifier_state = detect_modifiers(
                 // SAFETY: reads the async key state table; no side effects.
@@ -525,10 +572,12 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
             |state| {
                 state.engine.reset();
                 state.last_window = None;
+                state.bounce.reset();
             },
             |state| {
                 state.engine.reset();
                 state.last_window = None;
+                state.bounce.reset();
             },
         );
     }
@@ -736,10 +785,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use std::cell::Cell;
+    use std::time::{Duration, Instant};
 
     use super::{
-        HookWatchdog, ModifierState, detect_modifiers, edit_inputs, is_supported_layout,
-        process_basename, with_state,
+        HookWatchdog, KEY_BOUNCE_WINDOW, KeyDebounce, ModifierState, detect_modifiers, edit_inputs,
+        is_supported_layout, process_basename, with_state,
     };
     use crate::edit_diff::edit_diff;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -763,6 +813,38 @@ mod tests {
         assert!(!shift.chord(), "Shift alone is not a shortcut chord");
         let none = detect_modifiers(|_| false, false, false, false);
         assert!(!none.ctrl && !none.alt && !none.win && !none.shift && !none.chord());
+    }
+
+    #[test]
+    fn bounce_down_after_recent_release_is_ignored() {
+        let start = Instant::now();
+        let mut bounce = KeyDebounce::default();
+        assert!(
+            !bounce.is_bounce_down(0x08, start),
+            "the first press has no prior release"
+        );
+        bounce.note_release(0x08, start);
+        assert!(
+            bounce.is_bounce_down(0x08, start + Duration::from_millis(4)),
+            "a re-press within the bounce window must be dropped"
+        );
+        assert!(
+            bounce.is_bounce_down(0x08, start + KEY_BOUNCE_WINDOW - Duration::from_millis(1)),
+            "the boundary stays inside the debounce window"
+        );
+        assert!(
+            !bounce.is_bounce_down(0x08, start + KEY_BOUNCE_WINDOW),
+            "a deliberate re-press after the window must pass"
+        );
+        assert!(
+            !bounce.is_bounce_down(0x41, start + Duration::from_millis(4)),
+            "debounce is per key"
+        );
+        bounce.reset();
+        assert!(
+            !bounce.is_bounce_down(0x08, start + Duration::from_millis(4)),
+            "reset clears stale bounce history"
+        );
     }
 
     #[test]
