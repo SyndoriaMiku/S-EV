@@ -937,7 +937,6 @@ struct TrayApp {
     window_sized: bool,
     hide_frames: u8,
     section: SettingsSection,
-    evkey_path: Option<PathBuf>,
     picker_rx: Option<Receiver<PickerOutcome>>,
     update_rx: Option<Receiver<UpdateOutcome>>,
     update_message: Option<String>,
@@ -1693,7 +1692,6 @@ impl TrayApp {
                 status,
                 tsf_state,
                 section,
-                evkey_path,
                 update_message,
                 update_error,
                 ..
@@ -1902,132 +1900,102 @@ impl TrayApp {
                             }
                             SettingsSection::Apps => {
                                 section_heading(ui, SettingsSection::Apps.label());
-                                group_title(ui, "Đang loại trừ");
-                                ui.add_space(6.0);
-                                let mut remove_index = None;
-                                let apps = draft.excluded_apps.clone();
-                                if apps.is_empty() {
-                                    muted_note(ui, "Chưa loại trừ ứng dụng nào.");
-                                    ui.add_space(10.0);
-                                } else {
-                                    for (index, app) in apps.iter().enumerate() {
-                                        egui::Frame::new()
-                                            .fill(SURFACE)
-                                            .corner_radius(7.0)
-                                            .inner_margin(egui::Margin::symmetric(14, 10))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(app.as_str())
-                                                            .size(13.0)
-                                                            .color(TEXT),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if ui
-                                                                .add(text_button("Xóa", DANGER))
-                                                                .clicked()
-                                                            {
-                                                                remove_index = Some(index);
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                        ui.add_space(6.0);
-                                    }
-                                }
-                                if let Some(index) = remove_index {
-                                    draft.remove_exclusion(index);
-                                }
-                                ui.add_space(16.0);
-                                group_title(ui, "Thêm ứng dụng");
-                                ui.add_space(6.0);
-                                let mut add = false;
-                                ui.horizontal(|ui| {
-                                    let response = ui.add(
-                                        egui::TextEdit::singleline(&mut draft.new_exclusion)
-                                            .hint_text("chrome.exe")
-                                            .desired_width(280.0)
-                                            .margin(egui::Margin::symmetric(12, 9)),
-                                    );
-                                    let enter = response.lost_focus()
-                                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                    if ui.add(secondary_button("Thêm")).clicked() || enter {
-                                        add = true;
-                                    }
-                                });
-                                if add {
-                                    if let Err(err) = draft.add_new_exclusion() {
-                                        *error = Some(err.to_string());
-                                    } else {
-                                        *error = None;
-                                        *status = None;
-                                    }
-                                }
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    let pick_button = ui.add_enabled(
-                                        !picking,
-                                        secondary_button("Kéo chọn cửa sổ"),
-                                    );
-                                    if (pick_button.is_pointer_button_down_on()
-                                        || pick_button.clicked())
-                                        && !picking
-                                    {
-                                        start_picker = true;
-                                    }
-                                    let evkey_button =
-                                        ui.add(secondary_button("Nhập từ EVKey"));
-                                    let evkey_hover = evkey_path
-                                        .as_deref()
-                                        .map(|path| path.display().to_string())
-                                        .unwrap_or_else(|| {
-                                            "Không tìm thấy setting.tree của EVKey.".to_owned()
-                                        });
-                                    if evkey_button.on_hover_text(evkey_hover).clicked() {
-                                        *error = None;
-                                        let loaded = match evkey_path.as_deref() {
-                                            Some(path) => sev_config::evkey::load_exclusions(path)
-                                                .map_err(|err| {
-                                                    format!(
-                                                        "Không đọc được setting.tree của EVKey: {err}"
-                                                    )
-                                                }),
-                                            None => Err(
-                                                "Không tìm thấy setting.tree của EVKey.".to_owned()
-                                            ),
-                                        };
-                                        match loaded {
-                                            Ok(evkey_apps) => {
-                                                let before = draft.excluded_apps.len();
-                                                for app in &evkey_apps {
-                                                    if let Err(err) = draft.add_exclusion(app) {
-                                                        *error = Some(err.to_string());
-                                                        break;
-                                                    }
-                                                }
-                                                if error.is_none() {
-                                                    *status = Some(format!(
-                                                        "Đã nhập {} ứng dụng từ EVKey. Bấm Lưu cài đặt để áp dụng.",
-                                                        draft
-                                                            .excluded_apps
-                                                            .len()
-                                                            .saturating_sub(before)
-                                                    ));
-                                                }
-                                            }
-                                            Err(err) => *error = Some(err),
+                                surface(ui, |ui| {
+                                    group_title(ui, "Thêm ứng dụng");
+                                    ui.add_space(6.0);
+                                    let mut add = false;
+                                    ui.horizontal(|ui| {
+                                        let response = ui.add(
+                                            egui::TextEdit::singleline(&mut draft.new_exclusion)
+                                                .hint_text("chrome.exe")
+                                                .desired_width(280.0)
+                                                .margin(egui::Margin::symmetric(12, 9)),
+                                        );
+                                        let enter = response.lost_focus()
+                                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                        if ui.add(primary_button("Thêm")).clicked() || enter {
+                                            add = true;
+                                        }
+                                        let pick_button = ui.add_enabled(
+                                            !picking,
+                                            secondary_button("Kéo chọn cửa sổ").fill(INPUT_BG),
+                                        );
+                                        if (pick_button.is_pointer_button_down_on()
+                                            || pick_button.clicked())
+                                            && !picking
+                                        {
+                                            start_picker = true;
+                                        }
+                                    });
+                                    if add {
+                                        if let Err(err) = draft.add_new_exclusion() {
+                                            *error = Some(err.to_string());
+                                        } else {
+                                            *error = None;
+                                            *status = None;
                                         }
                                     }
                                     if picking {
+                                        ui.add_space(6.0);
                                         muted_note(
                                             ui,
                                             "Đang chọn cửa sổ — thả chuột lên ứng dụng, chuột phải để hủy.",
                                         );
+                                    }
+                                    ui.add_space(16.0);
+                                    group_title(ui, "Đang loại trừ");
+                                    ui.add_space(6.0);
+                                    let mut remove_index = None;
+                                    let apps = draft.excluded_apps.clone();
+                                    if apps.is_empty() {
+                                        muted_note(ui, "Chưa loại trừ ứng dụng nào.");
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("sev-excluded-apps")
+                                            .max_height(200.0)
+                                            .auto_shrink([false, true])
+                                            .scroll_bar_visibility(
+                                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                            )
+                                            .show(ui, |ui| {
+                                                for (index, app) in apps.iter().enumerate() {
+                                                    egui::Frame::new()
+                                                        .fill(SURFACE_HOVER)
+                                                        .corner_radius(5.0)
+                                                        .inner_margin(egui::Margin::symmetric(10, 5))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(app.as_str())
+                                                                        .size(12.0)
+                                                                        .color(TEXT),
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .add(text_button(
+                                                                                "Xóa", DANGER,
+                                                                            ))
+                                                                            .clicked()
+                                                                        {
+                                                                            remove_index =
+                                                                                Some(index);
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        });
+                                                    if index + 1 < apps.len() {
+                                                        ui.add_space(4.0);
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    if let Some(index) = remove_index {
+                                        draft.remove_exclusion(index);
                                     }
                                 });
                             }
@@ -2296,7 +2264,6 @@ pub fn run() -> Result<(), String> {
         window_sized: false,
         hide_frames: 3,
         section: SettingsSection::default(),
-        evkey_path: crate::evkey::find_setting_path(),
         picker_rx: None,
         update_rx: None,
         update_message: None,
