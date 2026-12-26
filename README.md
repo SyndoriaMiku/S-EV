@@ -45,8 +45,7 @@ toggle hotkeys, and portable configuration stored in `sev.json` beside
   unchanged. Add apps by typing an executable name, by pressing and dragging
   **Kéo chọn cửa sổ** onto a window (the hovered window gets a purple border;
   releasing the left button immediately selects the window under the pointer
-  and fills its process name into the text box for confirmation with **Thêm**),
-  or by a one-time import from a `setting.tree` exclusion file.
+  and fills its process name into the text box for confirmation with **Thêm**).
 - **Two optional hotkeys**: set one to toggle English/Vietnamese and one to
   switch Telex/VNI. Choose `Ctrl` / `Shift` / `Alt` / `Win` with a letter,
   digit, or function key. A hotkey already used by another program is rejected
@@ -131,8 +130,7 @@ so do not move the DLL while it is registered.
   dropdown, and current backend/hotkey status.
 - **Phím tắt** - editors for the E/V toggle hotkey and the Telex/VNI switch
   hotkey.
-- **Ứng dụng** - exclusion list with manual entry, window drag picker, and
-  one-time `setting.tree` import.
+- **Ứng dụng** - exclusion list with manual entry and window drag picker.
 - **Hệ thống** - start with Windows, TSF registration/unregistration, open
   Windows keyboard settings, and restart Hook tray as Administrator.
 - **Thông tin** - software name/version, verified GitHub Release update, and

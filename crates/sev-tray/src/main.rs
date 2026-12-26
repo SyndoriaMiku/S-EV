@@ -2,7 +2,6 @@
 
 mod app;
 mod backend;
-mod evkey;
 mod picker;
 mod settings;
 mod single_instance;
