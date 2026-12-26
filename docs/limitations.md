@@ -48,7 +48,10 @@ Verification already performed:
   Hook was checked in Chrome textarea, contenteditable and address-bar fields:
   `tieengs` → `tiếng`, Backspace → `tiêng`; `ddoanj` → `đoạn`, Backspace →
   `đoan`; Chrome also handled the `aaa`/`tiếng`/`thuowngf` replacements.
-  The reported Edge/Chrome Backspace double-delete has not reproduced yet.
+  The reported Edge/Chrome Backspace double-delete was later traced to noisy
+  key bounce: one OpenCode Backspace press produced a down/up/down sequence
+  4 ms apart. A 30 ms same-key release debounce drops the duplicate; a bounced
+  Backspace deletes once while deliberate presses 80 ms apart still delete twice.
 - Live UI checks: tray icon assets render E (blue) / V (orange) and update with
   the saved enabled state; single left click toggles E/V; double click opens
   the full settings window; right click opens the focused compact panel and a
@@ -85,6 +88,9 @@ Verification already performed:
   `SendInput` as Backspace key events and UTF-16 Unicode key events. Each edit
   is sent as one ordered, tagged batch (`dwExtraInfo`); S-EV ignores its own
   injected input so Backspace is not processed twice.
+- Physical key-downs arriving less than 30 ms after the same key's key-up are
+  ignored as key bounce. Key-repeat downs have no intervening key-up and are
+  unaffected.
 - Hook cannot see the app's caret, selection, or inline suggestion/autocomplete
   state. If the app has an inline suggestion selected (or owns autocomplete
   text at the caret), S-EV's Backspace/insertion may edit or remove that
