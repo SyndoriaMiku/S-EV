@@ -126,10 +126,9 @@ Verification already performed:
 - Only ASCII letters and Backspace drive Telex; digits, punctuation, spaces,
   Enter, Tab, Esc, navigation keys, and Delete end the word. Words are capped
   at 64 characters; the next key ends the word and passes through.
-- Telex restores a word to its literal typed keys when the transformed result
-  is not a valid Vietnamese syllable (for example `Erez` and `Deepseek`).
-  `z` clears the tone only when it follows an active tone key; otherwise it
-  types `z` literally.
+- Telex accepts modifier keys in flexible order; transformed words that are
+  not valid Vietnamese syllables restore to the literal keys typed (for example
+  `Deepseek`). `z` clears an active tone and otherwise types `z` literally.
 
 ### Elevation and UIPI
 

@@ -113,10 +113,19 @@ fn tone_keys_and_z() {
 #[test]
 fn english_words_restore_literal_instead_of_invalid_telex() {
     check(&[
-        ("Erez", "Erez"),
         ("Deepseek", "Deepseek"),
         ("DeepSeek", "DeepSeek"),
         ("Chrome", "Chrome"),
+    ]);
+}
+
+#[test]
+fn flexible_modifier_order_is_preserved() {
+    check(&[
+        ("tienge", "tiêng"),
+        ("tieesng", "tiếng"),
+        ("tieengsz", "tiêng"),
+        ("hofez", "hoe"),
     ]);
 }
 
