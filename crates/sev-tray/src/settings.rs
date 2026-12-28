@@ -431,6 +431,7 @@ pub struct SettingsDraft {
     pub excluded_apps: Vec<String>,
     pub new_exclusion: String,
     pub start_with_windows: bool,
+    pub z_clears_tone: bool,
 }
 
 impl SettingsDraft {
@@ -444,6 +445,7 @@ impl SettingsDraft {
             excluded_apps: config.excluded_apps.clone(),
             new_exclusion: String::new(),
             start_with_windows: config.start_with_windows,
+            z_clears_tone: config.z_clears_tone,
         }
     }
 
@@ -479,6 +481,7 @@ impl SettingsDraft {
             toggle_hotkey,
             toggle_method_hotkey,
             start_with_windows: self.start_with_windows,
+            z_clears_tone: self.z_clears_tone,
         })
     }
 
@@ -1289,6 +1292,7 @@ mod tests {
                 toggle_hotkey: Some("Ctrl+Shift+V".into()),
                 toggle_method_hotkey: None,
                 start_with_windows: false,
+                z_clears_tone: true,
             },
         )
         .unwrap();

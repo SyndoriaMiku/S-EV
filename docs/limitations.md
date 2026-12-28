@@ -127,7 +127,8 @@ Verification already performed:
   Enter, Tab, Esc, navigation keys, and Delete end the word. Words are capped
   at 64 characters; the next key ends the word and passes through.
 - Telex accepts modifier keys in flexible order; `z` clears an active tone and
-  otherwise types `z` literally.
+  otherwise types `z` literally, unless `z_clears_tone` is `false`, in which
+  case `z` always types `z`.
 
 ### Elevation and UIPI
 

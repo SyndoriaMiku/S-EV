@@ -11,7 +11,9 @@ toggle hotkeys, and portable configuration stored in `sev.json` beside
 - **Telex đơn giản**: `tieengs` -> `tiếng`, `thuowngf` -> `thường`,
   `hoaf` -> `hòa`. A standalone `w` stays `w`; `aw`/`ow`/`uw` form
   `ă`/`ơ`/`ư`, and `uow` forms `ươ`. Telex accepts modifier keys in flexible
-  order. `z` clears the active tone and otherwise types `z` literally.
+  order. `z` clears the active tone and otherwise types `z` literally; the
+  **Z xoá dấu** toggle in settings (shown only for Telex) can disable tone
+  clearing so `z` always types `z`.
 - **VNI**: `a1` -> `á`, `a2` -> `à`, `a3` -> `ả`, `a4` -> `ã`, `a5` -> `ạ`;
   `a6`/`e6`/`o6` add the circumflex, `o7`/`u7` add the horn, `a8` adds breve,
   and `d9` strokes `d`. Marker order is flexible (`a61`/`a16` -> `ấ`,
@@ -147,12 +149,15 @@ so do not move the DLL while it is registered.
   "excluded_apps": ["code.exe", "devenv.exe"],
   "toggle_hotkey": null,
   "toggle_method_hotkey": null,
-  "start_with_windows": false
+  "start_with_windows": false,
+  "z_clears_tone": true
 }
 ```
 
 `input_method` is `"telex"` or `"vni"`; older files without it default to
-`"telex"`. `toggle_hotkey` and `toggle_method_hotkey` are `null` when unset; an
+`"telex"`. `z_clears_tone` defaults to `true` (old files without it keep the
+same behavior); set it to `false` to make Telex `z` type literally instead of
+clearing the tone. `toggle_hotkey` and `toggle_method_hotkey` are `null` when unset; an
 empty string is also accepted and saved as `null`. If `sev.json` is missing,
 defaults are used. Saves write a temporary file, keep the previous file as
 `sev.json.bak`, and replace `sev.json` atomically. Corrupt configuration is left

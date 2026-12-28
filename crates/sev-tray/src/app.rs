@@ -1849,6 +1849,15 @@ impl TrayApp {
                                             },
                                         );
                                     });
+                                    if draft.input_method == InputMethod::Telex {
+                                        ui.add_space(14.0);
+                                        toggle_row(
+                                            ui,
+                                            "Z xoá dấu",
+                                            "Tắt để gõ Z bình thường",
+                                            &mut draft.z_clears_tone,
+                                        );
+                                    }
                                 });
                                 ui.add_space(24.0);
                                 group_title(ui, "Hiện tại");

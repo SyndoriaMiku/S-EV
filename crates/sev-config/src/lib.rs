@@ -28,6 +28,7 @@ pub struct Config {
     pub toggle_hotkey: Option<String>,
     pub toggle_method_hotkey: Option<String>,
     pub start_with_windows: bool,
+    pub z_clears_tone: bool,
 }
 
 impl Default for Config {
@@ -40,6 +41,7 @@ impl Default for Config {
             toggle_hotkey: None,
             toggle_method_hotkey: None,
             start_with_windows: false,
+            z_clears_tone: true,
         }
     }
 }

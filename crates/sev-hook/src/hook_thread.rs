@@ -521,9 +521,9 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
                 hook.flags.0 & LLKHF_ALTDOWN.0 != 0,
             );
             let modifier_held = modifier_state.chord();
-            let active_method = active_method_now(window);
-            let active = active_method.is_some();
-            let method = active_method.unwrap_or(InputMethod::Telex);
+            let active_settings = active_settings_now(window);
+            let active = active_settings.is_some();
+            let (method, z_clears_tone) = active_settings.unwrap_or((InputMethod::Telex, true));
             let (translated, reliable) = if key_up || modifier_held || !active {
                 (None, true)
             } else {
@@ -538,6 +538,7 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
                 foreground_changed,
                 active: active && reliable,
                 method,
+                z_clears_tone,
             };
             decide_key(&mut state.engine, &mut SendInputSink, &event)
         },
@@ -548,13 +549,16 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 /// Snapshot-based activity/method check that never waits. Busy shared state counts as inactive.
-fn active_method_now(window: isize) -> Option<InputMethod> {
+fn active_settings_now(window: isize) -> Option<(InputMethod, bool)> {
     let requests = REQUESTS.try_lock().ok()?;
     let requests = requests.as_ref()?;
     let config = CONFIG.try_lock().ok()?;
     let config = config.as_ref()?;
     if telex_active(&SLOT, requests, config, window, Instant::now()) {
-        config.try_read().ok().map(|config| config.input_method)
+        config
+            .try_read()
+            .ok()
+            .map(|config| (config.input_method, config.z_clears_tone))
     } else {
         None
     }

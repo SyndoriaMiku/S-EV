@@ -44,6 +44,7 @@ fn partial_config_fills_defaults_and_empty_hotkey_is_none() {
     assert!(!result.config.enabled);
     assert_eq!(result.config.backend, Backend::Hook);
     assert_eq!(result.config.input_method, InputMethod::Telex);
+    assert!(result.config.z_clears_tone);
     assert_eq!(result.config.toggle_hotkey, None);
     assert_eq!(result.config.toggle_method_hotkey, None);
     assert_eq!(result.diagnostic, None);
@@ -66,6 +67,7 @@ fn round_trip_preserves_values_with_normalized_exclusions() {
         toggle_hotkey: Some("Ctrl+Shift+V".into()),
         toggle_method_hotkey: Some("Alt+F8".into()),
         start_with_windows: false,
+        z_clears_tone: false,
     };
     save(&path, &config).unwrap();
     let result = load(&path);

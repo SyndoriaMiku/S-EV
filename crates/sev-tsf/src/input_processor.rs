@@ -77,6 +77,14 @@ impl TextService {
         self.buffer.set_method(method);
     }
 
+    pub fn set_z_clears_tone(&mut self, z_clears_tone: bool) {
+        self.buffer.set_z_clears_tone(z_clears_tone);
+    }
+
+    pub fn z_clears_tone(&self) -> bool {
+        self.buffer.z_clears_tone()
+    }
+
     pub fn method(&self) -> InputMethod {
         self.buffer.method()
     }
@@ -952,11 +960,15 @@ fn key_test_phase(
     };
     let method_changed = {
         let mut service = lock_service(shared)?;
-        let changed = service.method() != config.input_method;
-        if changed {
+        let method_changed = service.method() != config.input_method;
+        if method_changed {
             service.set_method(config.input_method);
         }
-        changed
+        let z_changed = service.z_clears_tone() != config.z_clears_tone;
+        if z_changed {
+            service.set_z_clears_tone(config.z_clears_tone);
+        }
+        method_changed || z_changed
     };
     let has_composition = lock_service(shared)?.has_composition();
     if (context_changed || method_changed) && !has_composition {
@@ -1931,6 +1943,23 @@ mod tests {
     }
 
     #[test]
+    fn z_clear_tone_can_be_disabled_from_config() {
+        let config = Config {
+            z_clears_tone: false,
+            ..tsf_config()
+        };
+        let config_path = temp_config(&config);
+        let shared = activated_shared(Some(config_path.clone()));
+        let (state, context) = new_context();
+        for c in "as".chars() {
+            assert!(type_char(&shared, &context, c, "notepad.exe").as_bool());
+        }
+        assert!(type_char(&shared, &context, 'z', "notepad.exe").as_bool());
+        assert_eq!(state.borrow().text, "áz");
+        let _ = fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
     fn first_letter_over_partial_selection_keeps_caret_and_second_key_edits() {
         let config_path = temp_config(&tsf_config());
         let shared = activated_shared(Some(config_path.clone()));
@@ -2085,6 +2114,7 @@ mod tests {
                 toggle_method_hotkey: None,
                 input_method: InputMethod::Telex,
                 start_with_windows: false,
+                z_clears_tone: true,
             },
         )
         .unwrap();
@@ -2395,6 +2425,7 @@ mod tests {
                 toggle_method_hotkey: None,
                 input_method: InputMethod::Telex,
                 start_with_windows: false,
+                z_clears_tone: true,
             },
         )
         .unwrap();

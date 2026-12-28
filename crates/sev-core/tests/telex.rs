@@ -111,6 +111,22 @@ fn tone_keys_and_z() {
 }
 
 #[test]
+fn z_clears_tone_can_be_disabled() {
+    let mut enabled = WordBuffer::default();
+    for c in "as".chars() {
+        enabled.push(c);
+    }
+    assert_eq!(enabled.push('z'), "a");
+
+    let mut disabled = WordBuffer::new(InputMethod::Telex);
+    disabled.set_z_clears_tone(false);
+    for c in "as".chars() {
+        disabled.push(c);
+    }
+    assert_eq!(disabled.push('z'), "áz");
+}
+
+#[test]
 fn flexible_modifier_order_is_preserved() {
     check(&[
         ("tienge", "tiêng"),

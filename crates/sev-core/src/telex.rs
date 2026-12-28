@@ -159,6 +159,7 @@ struct Word {
     /// VNI tone digit whose validity still depends on the rest of the syllable.
     pending_tone: Option<PendingTone>,
     method: InputMethod,
+    z_clears_tone: bool,
 }
 
 impl Default for Word {
@@ -168,6 +169,7 @@ impl Default for Word {
             tone: None,
             pending_tone: None,
             method: InputMethod::Telex,
+            z_clears_tone: true,
         }
     }
 }
@@ -253,7 +255,7 @@ impl Word {
                 }
                 return;
             }
-            if lower == 'z' && vowel_seen && self.tone.is_some() {
+            if lower == 'z' && vowel_seen && self.tone.is_some() && self.z_clears_tone {
                 self.tone = None;
                 return;
             }
@@ -555,7 +557,12 @@ pub fn transform(raw: &str) -> String {
 
 /// Renders the display text for a raw keystroke sequence in the selected input method.
 pub fn transform_with(raw: &str, method: InputMethod) -> String {
+    transform_options(raw, method, true)
+}
+
+fn transform_options(raw: &str, method: InputMethod, z_clears_tone: bool) -> String {
     let mut word = Word::new(method);
+    word.z_clears_tone = z_clears_tone;
     for c in raw.chars() {
         word.key(c);
     }
@@ -588,6 +595,7 @@ pub struct PushResult {
 pub struct WordBuffer {
     raw: String,
     method: InputMethod,
+    z_clears_tone: bool,
 }
 
 impl Default for WordBuffer {
@@ -601,6 +609,7 @@ impl WordBuffer {
         Self {
             raw: String::new(),
             method,
+            z_clears_tone: true,
         }
     }
 
@@ -612,6 +621,17 @@ impl WordBuffer {
     pub fn set_method(&mut self, method: InputMethod) {
         if self.method != method {
             self.method = method;
+            self.raw.clear();
+        }
+    }
+
+    pub fn z_clears_tone(&self) -> bool {
+        self.z_clears_tone
+    }
+
+    pub fn set_z_clears_tone(&mut self, z_clears_tone: bool) {
+        if self.z_clears_tone != z_clears_tone {
+            self.z_clears_tone = z_clears_tone;
             self.raw.clear();
         }
     }
@@ -655,14 +675,14 @@ impl WordBuffer {
         }
         self.raw.push(c);
         PushResult {
-            display: transform_with(&self.raw, self.method),
+            display: transform_options(&self.raw, self.method, self.z_clears_tone),
             consumed: true,
         }
     }
 
     pub fn backspace(&mut self) -> String {
         self.raw.pop();
-        transform_with(&self.raw, self.method)
+        transform_options(&self.raw, self.method, self.z_clears_tone)
     }
 
     pub fn clear(&mut self) {
