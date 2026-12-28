@@ -161,8 +161,6 @@ struct Word {
     method: InputMethod,
     /// True when the user explicitly escaped a modifier key into literal text.
     literal_escape: bool,
-    /// True while the last vowel-affecting key was a tone key, so `z` can undo it.
-    tone_claim: bool,
 }
 
 impl Default for Word {
@@ -173,7 +171,6 @@ impl Default for Word {
             pending_tone: None,
             method: InputMethod::Telex,
             literal_escape: false,
-            tone_claim: false,
         }
     }
 }
@@ -252,7 +249,6 @@ impl Word {
                 if self.tone == Some(t) {
                     // Repeating the active tone key cancels the tone and types the key literally.
                     self.tone = None;
-                    self.tone_claim = false;
                     if self.is_vietnamese_syllable() {
                         self.literal_escape = true;
                     }
@@ -260,19 +256,15 @@ impl Word {
                 } else {
                     // A different tone key replaces the active tone.
                     self.tone = Some(t);
-                    self.tone_claim = true;
                 }
                 return;
             }
             if lower == 'z' && vowel_seen {
-                if self.tone.is_some() && self.tone_claim {
+                if self.tone.is_some() {
                     self.tone = None;
-                    self.tone_claim = false;
                     return;
                 }
-                if self.tone.is_none() {
-                    self.literal_escape = true;
-                }
+                self.literal_escape = true;
             }
         }
         match self.method {
@@ -503,20 +495,21 @@ impl Word {
     }
 
     fn key_vowel(&mut self, k: char, upper: bool) {
-        self.tone_claim = false;
-        let Some(last) = self.letters.last_mut() else {
+        let run = vowel_run(&self.letters);
+        if let Some(&i) = run
+            .iter()
+            .find(|&&i| self.letters[i].base == k && self.letters[i].shape == Shape::Circumflex)
+        {
+            self.letters[i].shape = Shape::Plain;
             self.letters.push(Letter::new(k, upper));
             return;
-        };
-        if last.is_vowel() && last.base == k {
-            match last.shape {
-                Shape::Circumflex => {
-                    last.shape = Shape::Plain;
-                    self.letters.push(Letter::new(k, upper));
-                }
-                Shape::Plain => last.shape = Shape::Circumflex,
-                Shape::Breve | Shape::Horn => self.letters.push(Letter::new(k, upper)),
-            }
+        }
+        if let Some(&i) = run
+            .iter()
+            .rev()
+            .find(|&&i| self.letters[i].base == k && self.letters[i].shape == Shape::Plain)
+        {
+            self.letters[i].shape = Shape::Circumflex;
             return;
         }
         self.letters.push(Letter::new(k, upper));
