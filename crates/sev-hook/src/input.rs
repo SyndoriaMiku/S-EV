@@ -91,6 +91,8 @@ pub struct KeyEvent {
     pub active: bool,
     /// Input method currently selected for the foreground app.
     pub method: InputMethod,
+    /// Telex only: `z` clears the active tone mark.
+    pub z_clears_tone: bool,
 }
 
 /// What the hook does with the physical key.
@@ -188,6 +190,14 @@ impl Engine {
         self.buffer.set_method(method);
     }
 
+    pub fn z_clears_tone(&self) -> bool {
+        self.buffer.z_clears_tone()
+    }
+
+    pub fn set_z_clears_tone(&mut self, z_clears_tone: bool) {
+        self.buffer.set_z_clears_tone(z_clears_tone);
+    }
+
     /// Sends the edit to `desired` and commits it only if the OS accepted every event.
     fn show<S: InputSink>(&mut self, sink: &mut S, desired: &str) -> Step {
         let edit = edit_diff(&self.shown, desired);
@@ -236,9 +246,10 @@ pub fn decide_key<S: InputSink>(engine: &mut Engine, sink: &mut S, event: &KeyEv
         engine.reset();
         return Step::Pass;
     }
-    if engine.buffer_method() != event.method {
+    if engine.buffer_method() != event.method || engine.z_clears_tone() != event.z_clears_tone {
         engine.reset();
         engine.set_method(event.method);
+        engine.set_z_clears_tone(event.z_clears_tone);
     }
     if event.vk == VK_BACK {
         return engine.backspace(sink);
@@ -297,6 +308,7 @@ mod tests {
             foreground_changed: false,
             active: true,
             method: InputMethod::Telex,
+            z_clears_tone: true,
         }
     }
 
@@ -414,6 +426,24 @@ mod tests {
             "the first Telex key after switching should start a fresh word"
         );
         assert_eq!(sink.last(), edit(0, &[0x0061]));
+    }
+
+    #[test]
+    fn telex_z_tone_clear_option_can_be_disabled() {
+        let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
+        for c in "as".chars() {
+            let event = KeyEvent {
+                z_clears_tone: false,
+                ..letter(c)
+            };
+            assert_eq!(press(&mut engine, &mut sink, event), Step::Swallow);
+        }
+        let z = KeyEvent {
+            z_clears_tone: false,
+            ..letter('z')
+        };
+        assert_eq!(press(&mut engine, &mut sink, z), Step::Swallow);
+        assert_eq!(sink.last(), edit(0, &[0x007A]));
     }
 
     #[test]
