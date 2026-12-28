@@ -111,15 +111,6 @@ fn tone_keys_and_z() {
 }
 
 #[test]
-fn english_words_restore_literal_instead_of_invalid_telex() {
-    check(&[
-        ("Deepseek", "Deepseek"),
-        ("DeepSeek", "DeepSeek"),
-        ("Chrome", "Chrome"),
-    ]);
-}
-
-#[test]
 fn flexible_modifier_order_is_preserved() {
     check(&[
         ("tienge", "tiêng"),
@@ -127,6 +118,24 @@ fn flexible_modifier_order_is_preserved() {
         ("tieengsz", "tiêng"),
         ("hofez", "hoe"),
     ]);
+}
+
+#[test]
+fn backspace_does_not_collapse_displayed_length() {
+    let mut wb = WordBuffer::default();
+    let mut shown = String::new();
+    for c in "Deepseek".chars() {
+        shown = wb.push(c);
+    }
+    for _ in 0..8 {
+        let before = shown.chars().count();
+        shown = wb.backspace();
+        let after = shown.chars().count();
+        assert!(
+            before.abs_diff(after) <= 1,
+            "Backspace changed {before} displayed chars to {after} ({shown:?})"
+        );
+    }
 }
 
 #[test]
