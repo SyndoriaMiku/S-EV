@@ -159,8 +159,6 @@ struct Word {
     /// VNI tone digit whose validity still depends on the rest of the syllable.
     pending_tone: Option<PendingTone>,
     method: InputMethod,
-    /// True when the user explicitly escaped a modifier key into literal text.
-    literal_escape: bool,
 }
 
 impl Default for Word {
@@ -170,7 +168,6 @@ impl Default for Word {
             tone: None,
             pending_tone: None,
             method: InputMethod::Telex,
-            literal_escape: false,
         }
     }
 }
@@ -249,9 +246,6 @@ impl Word {
                 if self.tone == Some(t) {
                     // Repeating the active tone key cancels the tone and types the key literally.
                     self.tone = None;
-                    if self.is_vietnamese_syllable() {
-                        self.literal_escape = true;
-                    }
                     self.letters.push(Letter::new(lower, upper));
                 } else {
                     // A different tone key replaces the active tone.
@@ -259,12 +253,9 @@ impl Word {
                 }
                 return;
             }
-            if lower == 'z' && vowel_seen {
-                if self.tone.is_some() {
-                    self.tone = None;
-                    return;
-                }
-                self.literal_escape = true;
+            if lower == 'z' && vowel_seen && self.tone.is_some() {
+                self.tone = None;
+                return;
             }
         }
         match self.method {
@@ -535,70 +526,6 @@ impl Word {
         }
     }
 
-    fn is_vietnamese_syllable(&self) -> bool {
-        let mut vowel_indices = self
-            .letters
-            .iter()
-            .enumerate()
-            .filter_map(|(index, letter)| letter.is_vowel().then_some(index));
-        let Some(first) = vowel_indices.next() else {
-            return true;
-        };
-        let mut last = first;
-        let mut count = 1;
-        for index in vowel_indices {
-            if index != last + 1 {
-                return false;
-            }
-            last = index;
-            count += 1;
-        }
-        if count > 3 {
-            return false;
-        }
-        let onset: String = self.letters[..first]
-            .iter()
-            .map(|letter| letter.base.to_ascii_lowercase())
-            .collect();
-        let valid_onset = matches!(
-            onset.as_str(),
-            "" | "b"
-                | "c"
-                | "ch"
-                | "d"
-                | "g"
-                | "gh"
-                | "h"
-                | "k"
-                | "kh"
-                | "l"
-                | "m"
-                | "n"
-                | "ng"
-                | "ngh"
-                | "nh"
-                | "p"
-                | "ph"
-                | "q"
-                | "r"
-                | "s"
-                | "t"
-                | "th"
-                | "tr"
-                | "v"
-                | "x"
-        );
-        let coda: String = self.letters[last + 1..]
-            .iter()
-            .map(|letter| letter.base.to_ascii_lowercase())
-            .collect();
-        valid_onset
-            && matches!(
-                coda.as_str(),
-                "" | "c" | "ch" | "m" | "n" | "ng" | "nh" | "p" | "t"
-            )
-    }
-
     fn render(&self) -> String {
         let marked = tone_target(&self.letters).zip(self.tone);
         let mut out = String::new();
@@ -632,12 +559,7 @@ pub fn transform_with(raw: &str, method: InputMethod) -> String {
     for c in raw.chars() {
         word.key(c);
     }
-    let rendered = word.render();
-    if method == InputMethod::Telex && !word.literal_escape && !word.is_vietnamese_syllable() {
-        raw.to_owned()
-    } else {
-        rendered
-    }
+    word.render()
 }
 
 /// Non-letter keys end the current word. Digits, punctuation and whitespace are all boundaries.

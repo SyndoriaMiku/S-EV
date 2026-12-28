@@ -11,9 +11,7 @@ toggle hotkeys, and portable configuration stored in `sev.json` beside
 - **Telex đơn giản**: `tieengs` -> `tiếng`, `thuowngf` -> `thường`,
   `hoaf` -> `hòa`. A standalone `w` stays `w`; `aw`/`ow`/`uw` form
   `ă`/`ơ`/`ư`, and `uow` forms `ươ`. Telex accepts modifier keys in flexible
-  order, and words whose transformed result is not a valid Vietnamese syllable
-  fall back to the literal keys typed (`Deepseek` stays unchanged). `z` clears
-  the active tone and otherwise types `z` literally.
+  order. `z` clears the active tone and otherwise types `z` literally.
 - **VNI**: `a1` -> `á`, `a2` -> `à`, `a3` -> `ả`, `a4` -> `ã`, `a5` -> `ạ`;
   `a6`/`e6`/`o6` add the circumflex, `o7`/`u7` add the horn, `a8` adds breve,
   and `d9` strokes `d`. Marker order is flexible (`a61`/`a16` -> `ấ`,
