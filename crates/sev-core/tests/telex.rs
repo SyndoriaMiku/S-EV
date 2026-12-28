@@ -102,9 +102,21 @@ fn tone_keys_and_z() {
         ("asff", "af"),
         ("asfs", "á"),
         ("asz", "a"),
-        ("az", "a"),
+        ("az", "az"),
+        ("aszz", "az"),
+        ("zz", "zz"),
         ("z", "z"),
         ("s", "s"),
+    ]);
+}
+
+#[test]
+fn english_words_restore_literal_instead_of_invalid_telex() {
+    check(&[
+        ("Erez", "Erez"),
+        ("Deepseek", "Deepseek"),
+        ("DeepSeek", "DeepSeek"),
+        ("Chrome", "Chrome"),
     ]);
 }
 
