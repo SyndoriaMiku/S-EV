@@ -62,6 +62,23 @@ pub fn context_worker<F: Foreground>(slot: Arc<Slot>, requests: Receiver<()>, mu
     }
 }
 
+/// Lowercase executable basename when Telex applies to `window`, otherwise `None`. Never blocks.
+pub fn active_basename(
+    slot: &Slot,
+    requests: &SyncSender<()>,
+    config: &RwLock<Config>,
+    window: isize,
+    now: Instant,
+) -> Option<String> {
+    let Some(basename) = fresh_basename(slot, window, now) else {
+        // Full queue means a refresh is already pending, so skipping is fine.
+        let _ = requests.try_send(());
+        return None;
+    };
+    let config = config.try_read().ok()?;
+    app_allows(&config, &basename).then_some(basename)
+}
+
 /// Whether Telex applies to the window `window`. Never blocks. A busy lock, a missing, stale or
 /// foreign snapshot, or a failed name lookup means "not active", and a refresh is requested.
 pub fn telex_active(
@@ -71,15 +88,7 @@ pub fn telex_active(
     window: isize,
     now: Instant,
 ) -> bool {
-    let Some(basename) = fresh_basename(slot, window, now) else {
-        // Full queue means a refresh is already pending, so skipping is fine.
-        let _ = requests.try_send(());
-        return false;
-    };
-    let Ok(config) = config.try_read() else {
-        return false;
-    };
-    app_allows(&config, &basename)
+    active_basename(slot, requests, config, window, now).is_some()
 }
 
 /// Basename from a snapshot of `window` no older than `MAX_SNAPSHOT_AGE`. Busy slot means `None`.

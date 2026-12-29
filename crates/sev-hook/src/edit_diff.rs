@@ -1,15 +1,21 @@
-/// Keystrokes that turn text already shown in an app into the desired text: `backspaces`
-/// deletions, then `insert` as UTF-16 code units.
+/// Transient character injected before browser edits. Typing it replaces an app-owned inline
+/// suggestion selection; the extra backspace that accompanies `guard` then removes it.
+pub const SUGGESTION_GUARD: u16 = 0x00B7;
+
+/// Keystrokes that turn text already shown in an app into the desired text: an optional
+/// `SUGGESTION_GUARD` character, `backspaces` deletions, then `insert` as UTF-16 code units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub backspaces: u16,
     pub insert: Vec<u16>,
+    pub guard: bool,
 }
 
 impl Edit {
-    /// Keyboard events needed to send this edit: one key-down and one key-up per backspace or UTF-16 unit.
+    /// Keyboard events needed to send this edit: one key-down and one key-up per guard,
+    /// backspace or UTF-16 unit.
     pub fn event_count(&self) -> usize {
-        (self.backspaces as usize + self.insert.len()) * 2
+        (self.backspaces as usize + self.insert.len() + usize::from(self.guard)) * 2
     }
 }
 
@@ -25,6 +31,7 @@ pub fn edit_diff(shown: &str, desired: &str) -> Edit {
     Edit {
         backspaces: u16::try_from(backspaces).expect("owned word length is capped"),
         insert: desired.chars().skip(prefix).flat_map(utf16).collect(),
+        guard: false,
     }
 }
 
@@ -58,7 +65,8 @@ mod tests {
                 edit_diff(shown, desired),
                 Edit {
                     backspaces,
-                    insert: insert.to_vec()
+                    insert: insert.to_vec(),
+                    guard: false,
                 },
                 "{shown:?} -> {desired:?}"
             );

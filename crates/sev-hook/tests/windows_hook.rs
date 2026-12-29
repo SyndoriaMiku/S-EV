@@ -79,6 +79,27 @@ fn edit_inputs_are_tagged_ordered_and_carry_utf16_units() {
 }
 
 #[test]
+fn guarded_edit_starts_with_middle_dot_and_extra_backspace() {
+    let mut edit = edit_diff("dat", "dât");
+    edit.guard = true;
+    edit.backspaces += 1;
+    let inputs = edit_inputs(&edit);
+    let keys: Vec<_> = inputs.iter().map(key_input).collect();
+
+    assert_eq!(keys.len(), 2 + 3 * 2 + 2 * 2);
+    assert_eq!(keys[0].wVk, VIRTUAL_KEY(0));
+    assert_eq!(keys[0].wScan, 0x00B7);
+    assert_eq!(keys[0].dwFlags, KEYEVENTF_UNICODE);
+    assert_eq!(keys[1].wScan, 0x00B7);
+    assert_eq!(keys[1].dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+    for key in &keys[2..8] {
+        assert_eq!(key.wVk, VK_BACK);
+    }
+    assert_eq!(keys[8].wScan, 0x00E2);
+    assert_eq!(keys[10].wScan, 0x0074);
+}
+
+#[test]
 fn empty_edit_produces_no_input() {
     assert!(edit_inputs(&edit_diff("", "")).is_empty());
 }
