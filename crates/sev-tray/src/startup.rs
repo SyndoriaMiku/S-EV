@@ -83,10 +83,10 @@ mod tests {
 
     #[test]
     fn command_line_quotes_the_exe_and_adds_silent() {
-        let exe = Path::new(r"C:\Tools\S-EV final\sev-tray.exe");
+        let exe = Path::new(r"C:\Tools\S-EV final\S-EV.exe");
         assert_eq!(
             command_line(exe),
-            "\"C:\\Tools\\S-EV final\\sev-tray.exe\" --silent"
+            "\"C:\\Tools\\S-EV final\\S-EV.exe\" --silent"
         );
     }
 }

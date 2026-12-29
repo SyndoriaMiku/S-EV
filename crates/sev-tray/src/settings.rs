@@ -1467,7 +1467,7 @@ mod tests {
     fn portable_config_resolves_beside_exe_from_another_working_directory() {
         let exe_dir = test_dir("portable_exe");
         let cwd_dir = test_dir("portable_cwd");
-        let exe = exe_dir.join("sev-tray.exe");
+        let exe = exe_dir.join("S-EV.exe");
         let path = resolve_config_path(&exe);
         assert_eq!(path, exe_dir.join("sev.json"));
 

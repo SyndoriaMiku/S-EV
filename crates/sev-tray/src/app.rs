@@ -1105,7 +1105,7 @@ impl TrayApp {
             RestartOutcome::Failed { message } => {
                 self.error = Some(message.clone());
                 if !self.instance.is_held() {
-                    eprintln!("S-EV tray: {message}");
+                    eprintln!("S-EV: {message}");
                     self.shutdown = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -2233,8 +2233,7 @@ impl eframe::App for TrayApp {
 }
 
 pub fn run() -> Result<(), String> {
-    let exe =
-        std::env::current_exe().map_err(|err| format!("could not locate sev-tray.exe: {err}"))?;
+    let exe = std::env::current_exe().map_err(|err| format!("could not locate S-EV.exe: {err}"))?;
     let config_path = resolve_config_path(&exe);
 
     let mut instance = TrayInstance::new(WindowsInstanceBackend::new());
@@ -2331,7 +2330,7 @@ pub fn run() -> Result<(), String> {
         ..Default::default()
     };
     let app_result = eframe::run_native(
-        "S-EV Tray",
+        "S-EV",
         options,
         Box::new(move |creation| {
             setup_fonts(&creation.egui_ctx);
@@ -2511,7 +2510,7 @@ mod tests {
     }
 
     fn exe() -> PathBuf {
-        std::env::temp_dir().join("sev-tray.exe")
+        std::env::temp_dir().join("S-EV.exe")
     }
 
     struct Fixture {

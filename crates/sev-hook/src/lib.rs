@@ -20,7 +20,7 @@ pub use input::{
 /// Shell verb for an explicitly user-requested elevated relaunch.
 pub const RUNAS_VERB: &str = "runas";
 /// Only the tray executable may be relaunched elevated.
-pub const TRAY_EXE_NAME: &str = "sev-tray.exe";
+pub const TRAY_EXE_NAME: &str = "S-EV.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElevationRequest {
@@ -62,7 +62,7 @@ impl fmt::Display for ElevationError {
 
 impl std::error::Error for ElevationError {}
 
-/// Validates that `exe` is `sev-tray.exe` and prepares the `runas` request. Pure: launches nothing.
+/// Validates that `exe` is `S-EV.exe` and prepares the `runas` request. Pure: launches nothing.
 pub fn elevation_request(exe: &Path) -> Result<ElevationRequest, ElevationError> {
     hook_thread::elevation_request(exe)
 }

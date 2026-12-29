@@ -27,7 +27,7 @@ fn main() {
 }
 
 fn report_error(error: &str) {
-    eprintln!("S-EV tray: {error}");
+    eprintln!("S-EV: {error}");
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::{PCWSTR, w};
     let text: Vec<u16> = error.encode_utf16().chain(Some(0)).collect();
@@ -36,7 +36,7 @@ fn report_error(error: &str) {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
-            w!("S-EV tray"),
+            w!("S-EV"),
             MB_OK | MB_ICONERROR,
         );
     }

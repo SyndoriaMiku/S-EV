@@ -16,7 +16,7 @@ Verification already performed:
   keys into user apps, write HKLM, show UAC, or load the DLL into real TSF
   clients. VNI Hook/TSF end-to-end typing and the physical global method hotkey
   still need manual verification.
-- Task 7 verified the release x64 `sev-tray.exe` and `sev_tsf.dll` are x64 PE
+- Task 7 verified the release x64 `S-EV.exe` and `sev_tsf.dll` are x64 PE
   files and that `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` pass.
 - Live follow-up (2026-12-24, physical keyboard): Hook passed ordinary and
@@ -58,7 +58,7 @@ Verification already performed:
   second right click hides it; the hotkey card checkboxes/key box and the
   System auto-start toggle were exercised. Auto-start writes
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\S-EV` with
-  `"sev-tray.exe" --silent` and removes it when disabled.
+  `"S-EV.exe" --silent` and removes it when disabled.
 - Live UI follow-up: removed the footer config path and extra helper copy,
   simplified **Thông tin** to name/version/update, added the press-and-drag
   window picker (**Kéo chọn cửa sổ**, tested by dragging onto Notepad and saving
@@ -201,7 +201,7 @@ Verification already performed:
   Moving, renaming, or deleting the DLL after registration leaves every TSF
   client pointing at a missing path; update or remove the registration first.
 - Tray settings have explicit **Register TSF (Administrator)** and **Unregister
-  TSF (Administrator)** buttons. They launch an elevated helper (`sev-tray.exe
+  TSF (Administrator)** buttons. They launch an elevated helper (`S-EV.exe
   --tsf-register`/`--tsf-unregister`) that loads the sibling `sev_tsf.dll` and
   calls `DllRegisterServer`/`DllUnregisterServer`; UAC cancellation leaves the
   tray running. There is still no installer or auto-start. Manual elevated
@@ -255,7 +255,7 @@ Verification already performed:
   keyboard layouts; interaction with other IMEs/candidate windows and live
   inline autocomplete selection has not been exercised.
 - `sev.json` is read beside the loaded DLL path (the tray writes beside
-  `sev-tray.exe`; keep both files in the same folder). Each key event reads the
+  `S-EV.exe`; keep both files in the same folder). Each key event reads the
   file once (the key-down phase reuses the decision/config from the test phase)
   and reparses only when bytes change, so config edits take effect in other
   processes without deactivation; the first key after a save may still run
@@ -292,7 +292,7 @@ Verification already performed:
   services/exits instead of running duplicates, but there is a short handoff
   window where services may be paused.
 - The **Add foreground app** button uses periodically sampled foreground
-  history that ignores `sev-tray.exe`; it captures the last other foreground
+  history that ignores `S-EV.exe`; it captures the last other foreground
   app, so a very short-lived window may not be the one recorded. Type the
   executable name manually if the wrong app is captured. Exclusion matching is
   by ASCII-lowercased basename only. EVKey compatibility reads either its
@@ -322,7 +322,7 @@ and human observation; do not treat any app/backend combination below as
 verified until checked.
 
 1. **Tray/UI and config**
-   - Launch release `sev-tray.exe`; check tray icon, left-click, tray menu
+   - Launch release `S-EV.exe`; check tray icon, left-click, tray menu
      (Open settings, Toggle Vietnamese input, Exit), settings layout, and
      hide-on-close.
    - Save settings in a normal folder and a read-only folder; verify
@@ -371,6 +371,6 @@ verified until checked.
      disappears from keyboard settings after manual keyboard cleanup, and no
      legacy HKCU key remains.
 4. **Release artifacts**
-   - Confirm the built release `sev-tray.exe` and `sev_tsf.dll` work in a clean
+   - Confirm the built release `S-EV.exe` and `sev_tsf.dll` work in a clean
      folder (and that TSF is registered from the final fixed path, not a moved
      debug build).

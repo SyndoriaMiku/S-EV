@@ -4,7 +4,7 @@ S-EV is a Vietnamese input method for Windows 10/11 x64 with **Telex** and
 **VNI** typing methods. It offers two input backends, **Hook** and **TSF**, a
 tray icon with Vietnamese/English state, per-application exclusions, optional
 toggle hotkeys, and portable configuration stored in `sev.json` beside
-`sev-tray.exe`.
+`S-EV.exe`.
 
 ## Features
 
@@ -55,33 +55,33 @@ toggle hotkeys, and portable configuration stored in `sev.json` beside
   and the previous registration is restored when possible.
 - **Start with Windows**: optional hidden tray startup; writes a per-user
   `Run` entry with `--silent`.
-- **Portable configuration**: `sev.json` lives beside `sev-tray.exe`; saves
+- **Portable configuration**: `sev.json` lives beside `S-EV.exe`; saves
   keep the previous file as `sev.json.bak`.
 - **Built-in update**: **Thông tin** checks the latest GitHub Release and
   requires a matching SHA-256 digest before staging the ZIP. A detached helper
   backs up both binaries, verifies both replacements, rolls back the pair on
   failure, and reports the result after the tray restarts.
 - **Support bundle**: **Thông tin** creates `S-EV-support-<timestamp>.zip`
-  beside `sev-tray.exe` and opens its folder. It contains one text report with
+  beside `S-EV.exe` and opens its folder. It contains one text report with
   selected app/Windows/backend/TSF status and sanitized recent errors/status;
   it does not include typed text, `sev.json`, excluded app names, or hotkey
   values. The ZIP is not uploaded.
 
 ## Files
 
-- `sev-tray.exe` - tray icon, settings window, global hotkey, Hook backend, and
+- `S-EV.exe` - tray icon, settings window, global hotkey, Hook backend, and
   update helper.
 - `sev_tsf.dll` - x64 TSF text service DLL, needed for TSF mode.
-- `sev.json` - created beside `sev-tray.exe` when settings are saved.
+- `sev.json` - created beside `S-EV.exe` when settings are saved.
 
-Keep `sev-tray.exe`, `sev_tsf.dll`, and `sev.json` in the same folder. The tray
-reads the one beside `sev-tray.exe`; TSF also reads the `sev.json` beside the
+Keep `S-EV.exe`, `sev_tsf.dll`, and `sev.json` in the same folder. The tray
+reads the one beside `S-EV.exe`; TSF also reads the `sev.json` beside the
 loaded DLL.
 
 ## Portable Hook mode
 
-1. Put `sev-tray.exe` in any folder writable by the current user.
-2. Run `sev-tray.exe`; defaults are Vietnamese enabled, backend `hook`, Telex,
+1. Put `S-EV.exe` in any folder writable by the current user.
+2. Run `S-EV.exe`; defaults are Vietnamese enabled, backend `hook`, Telex,
    no exclusions, and no hotkeys.
 3. Choose `Telex` or `VNI` in the header or **Gõ tiếng Việt** section, then
    click **Lưu cài đặt**. Use the right-click panel's picker to change and save
@@ -102,7 +102,7 @@ portable after registration: Windows stores the absolute path of `sev_tsf.dll`
 in `HKLM\Software\Classes\CLSID\{8f6c5e20-4e9a-4e7b-9f1c-3d2a1b7c9e01}\InprocServer32`,
 so do not move the DLL while it is registered.
 
-1. Copy `sev-tray.exe` and `sev_tsf.dll` into a permanent writable folder.
+1. Copy `S-EV.exe` and `sev_tsf.dll` into a permanent writable folder.
 2. In **Hệ thống**, click **Đăng ký TSF (Quản trị)** and approve the UAC
    prompt. Alternatively, from an elevated prompt run
    `C:\Windows\System32\regsvr32.exe "C:\path\to\sev_tsf.dll"`.

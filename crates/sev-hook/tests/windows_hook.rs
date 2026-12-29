@@ -119,13 +119,13 @@ fn process_basename_is_lowercase_file_name() {
         process_basename(r"C:\Windows\System32\NOTEPAD.EXE"),
         "notepad.exe"
     );
-    assert_eq!(process_basename("C:/Apps/sev-tray.exe"), "sev-tray.exe");
+    assert_eq!(process_basename("C:/Apps/S-EV.exe"), "s-ev.exe");
     assert_eq!(process_basename("code.exe"), "code.exe");
 }
 
 #[test]
 fn elevation_request_uses_runas_and_only_for_the_tray() {
-    let tray = Path::new(r"C:\Portable\sev-tray.exe");
+    let tray = Path::new(r"C:\Portable\S-EV.exe");
     assert_eq!(
         elevation_request(tray),
         Ok(ElevationRequest {
@@ -134,8 +134,8 @@ fn elevation_request_uses_runas_and_only_for_the_tray() {
         })
     );
     assert_eq!(RUNAS_VERB, "runas");
-    assert_eq!(TRAY_EXE_NAME, "sev-tray.exe");
-    let upper = Path::new(r"C:\Portable\SEV-TRAY.EXE");
+    assert_eq!(TRAY_EXE_NAME, "S-EV.exe");
+    let upper = Path::new(r"C:\Portable\S-EV.EXE");
     assert_eq!(elevation_request(upper).unwrap().verb, "runas");
 
     let notepad = Path::new(r"C:\Windows\notepad.exe");

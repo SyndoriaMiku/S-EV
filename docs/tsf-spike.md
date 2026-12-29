@@ -21,7 +21,7 @@ The reviewed Task 1 registration implementation:
   or otherwise elevate implicitly; a non-elevated caller fails before registry writes.
 - Requires an absolute existing `.dll` file and stores that absolute path in
   `HKLM\Software\Classes\CLSID\{c017369c-a817-40f9-9412-2d83cd27e764}\InprocServer32`. The DLL
-  must remain at the registered path after installation. `sev.json` remains beside `sev-tray.exe`;
+  must remain at the registered path after installation. `sev.json` remains beside `S-EV.exe`;
   only TSF registration writes outside the portable application directory.
 - Refuses existing or legacy HKCU probe keys rather than overwriting them. Registry creation
   disposition is tracked. On failure, only keys created by the registration attempt are rolled
