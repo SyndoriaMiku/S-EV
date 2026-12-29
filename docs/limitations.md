@@ -92,10 +92,12 @@ Verification already performed:
   ignored as key bounce. Key-repeat downs have no intervening key-up and are
   unaffected.
 - Hook cannot see the app's caret, selection, or inline suggestion/autocomplete
-  state. If the app has an inline suggestion selected (or owns autocomplete
-  text at the caret), S-EV's Backspace/insertion may edit or remove that
-  suggestion instead of only S-EV's own text. There is no composition range to
-  isolate; this is an inherent limit of the Hook approach.
+  state. For listed browsers (Chrome, Edge, Firefox, Brave, Opera, Vivaldi,
+  Chromium) and Excel, edits that delete characters first inject a transient
+  Unicode middle dot (`U+00B7`) and add one Backspace so an inline suggestion
+  selection is replaced and removed instead of consuming a real Backspace. This
+  mirrors EVKey's suggestion fix; other apps with app-owned selections still
+  have the Hook limitation. There is no composition range to isolate.
 - Apps that use raw input, read keyboard state directly, run games with
   anti-cheat, or reject synthetic input may ignore, duplicate, or flag S-EV's
   `SendInput` events. Text may be dropped, delayed, or inserted out of order if
@@ -342,8 +344,13 @@ verified until checked.
    - Word, browser address/search suggestion box, VS Code IntelliSense, and
      Windows Terminal: typing, Backspace, autocomplete/inline suggestion
      coexistence, and any raw-input/anti-cheat app you rely on.
-   - Click an app-owned inline suggestion/selection before typing/Backspace to
-     observe the known Hook limitation; verify no crash or double Backspace.
+   - In Chrome/Edge/Firefox address bar or search suggestion box with an inline
+     suggestion visible (e.g. history suggestion), type a Telex word such as
+     `data` and verify `dât` replaces `dat` without stray suggestion text or a
+     doubled character. Also verify Backspace edits only one typed character.
+   - Click an app-owned inline suggestion/selection outside the browser/Excel
+     list before typing/Backspace to observe the remaining Hook limitation;
+     verify no crash or double Backspace.
 3. **TSF mode**
    - With the release DLL in its fixed folder, click **Register TSF
      (Administrator)** in tray settings (or run elevated `regsvr32

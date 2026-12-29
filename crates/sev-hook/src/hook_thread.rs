@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use crate::context::{Foreground, Slot, context_worker, telex_active};
-use crate::edit_diff::Edit;
+use crate::context::{Foreground, Slot, active_basename, context_worker};
+use crate::edit_diff::{Edit, SUGGESTION_GUARD};
 use crate::input::{Engine, InputSink, KeyEvent, Origin, Step, decide_key, origin_of};
 
 #[derive(Debug)]
@@ -523,7 +523,8 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
             let modifier_held = modifier_state.chord();
             let active_settings = active_settings_now(window);
             let active = active_settings.is_some();
-            let (method, z_clears_tone) = active_settings.unwrap_or((InputMethod::Telex, true));
+            let (method, z_clears_tone, fix_suggestions) =
+                active_settings.unwrap_or((InputMethod::Telex, true, false));
             let (translated, reliable) = if key_up || modifier_held || !active {
                 (None, true)
             } else {
@@ -539,6 +540,7 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
                 active: active && reliable,
                 method,
                 z_clears_tone,
+                fix_suggestions,
             };
             decide_key(&mut state.engine, &mut SendInputSink, &event)
         },
@@ -549,19 +551,35 @@ unsafe fn keyboard_swallows(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 /// Snapshot-based activity/method check that never waits. Busy shared state counts as inactive.
-fn active_settings_now(window: isize) -> Option<(InputMethod, bool)> {
+fn active_settings_now(window: isize) -> Option<(InputMethod, bool, bool)> {
     let requests = REQUESTS.try_lock().ok()?;
     let requests = requests.as_ref()?;
     let config = CONFIG.try_lock().ok()?;
     let config = config.as_ref()?;
-    if telex_active(&SLOT, requests, config, window, Instant::now()) {
-        config
-            .try_read()
-            .ok()
-            .map(|config| (config.input_method, config.z_clears_tone))
-    } else {
-        None
-    }
+    let basename = active_basename(&SLOT, requests, config, window, Instant::now())?;
+    let config = config.try_read().ok()?;
+    Some((
+        config.input_method,
+        config.z_clears_tone,
+        uses_suggestion_guard(&basename),
+    ))
+}
+
+/// Browser and Excel edit controls can own an inline suggestion selection that a plain Backspace
+/// deletes instead of S-EV's character; the guard edit absorbs that selection first.
+pub fn uses_suggestion_guard(basename: &str) -> bool {
+    matches!(
+        basename,
+        "chrome.exe"
+            | "msedge.exe"
+            | "microsoftedge.exe"
+            | "brave.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "chromium.exe"
+            | "excel.exe"
+    )
 }
 
 unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -692,6 +710,18 @@ pub fn process_basename(path: &str) -> String {
 /// Ordered `SendInput` batch for one edit. Each key-down and key-up carries the S-EV tag.
 pub fn edit_inputs(edit: &Edit) -> Vec<INPUT> {
     let mut inputs = Vec::with_capacity(edit.event_count());
+    if edit.guard {
+        inputs.push(key_input(
+            VIRTUAL_KEY(0),
+            SUGGESTION_GUARD,
+            KEYEVENTF_UNICODE,
+        ));
+        inputs.push(key_input(
+            VIRTUAL_KEY(0),
+            SUGGESTION_GUARD,
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+        ));
+    }
     for _ in 0..edit.backspaces {
         inputs.push(key_input(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)));
         inputs.push(key_input(VK_BACK, 0, KEYEVENTF_KEYUP));
@@ -793,7 +823,7 @@ mod tests {
 
     use super::{
         HookWatchdog, KEY_BOUNCE_WINDOW, KeyDebounce, ModifierState, detect_modifiers, edit_inputs,
-        is_supported_layout, process_basename, with_state,
+        is_supported_layout, process_basename, uses_suggestion_guard, with_state,
     };
     use crate::edit_diff::edit_diff;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -982,6 +1012,34 @@ mod tests {
         assert_eq!(edit_inputs(&edit).len(), edit.event_count());
         let deletion = edit_diff("tiếng", "");
         assert_eq!(edit_inputs(&deletion).len(), deletion.event_count());
+        let mut guarded = edit_diff("dat", "dât");
+        guarded.guard = true;
+        guarded.backspaces += 1;
+        assert_eq!(edit_inputs(&guarded).len(), guarded.event_count());
+    }
+
+    #[test]
+    fn suggestion_guard_applies_only_to_browsers_and_excel() {
+        for app in [
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "brave.exe",
+            "excel.exe",
+        ] {
+            assert!(uses_suggestion_guard(app), "{app} should use the guard");
+        }
+        for app in [
+            "notepad.exe",
+            "code.exe",
+            "windows terminal.exe",
+            "sev-tray.exe",
+        ] {
+            assert!(
+                !uses_suggestion_guard(app),
+                "{app} should not use the guard"
+            );
+        }
     }
 
     #[test]

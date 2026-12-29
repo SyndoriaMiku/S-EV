@@ -93,6 +93,8 @@ pub struct KeyEvent {
     pub method: InputMethod,
     /// Telex only: `z` clears the active tone mark.
     pub z_clears_tone: bool,
+    /// The app can own an inline selection, so edits with deletions clear it with a guard first.
+    pub fix_suggestions: bool,
 }
 
 /// What the hook does with the physical key.
@@ -151,7 +153,7 @@ pub struct Engine {
 impl Engine {
     /// Extends the word with an ASCII letter or (in VNI mode) a digit. The caller passes every
     /// other key through.
-    pub fn typed<S: InputSink>(&mut self, sink: &mut S, c: char) -> Step {
+    pub fn typed<S: InputSink>(&mut self, sink: &mut S, c: char, fix_suggestions: bool) -> Step {
         if self.typed == MAX_WORD_CHARS {
             self.reset();
             return Step::Pass;
@@ -162,17 +164,17 @@ impl Engine {
             return Step::Pass;
         }
         self.typed += 1;
-        self.show(sink, &result.display)
+        self.show(sink, &result.display, fix_suggestions)
     }
 
     /// Deletes one character of an owned word. With no owned text the key passes through.
-    pub fn backspace<S: InputSink>(&mut self, sink: &mut S) -> Step {
+    pub fn backspace<S: InputSink>(&mut self, sink: &mut S, fix_suggestions: bool) -> Step {
         if self.typed == 0 {
             return Step::Pass;
         }
         self.typed -= 1;
         let desired = self.buffer.backspace();
-        self.show(sink, &desired)
+        self.show(sink, &desired, fix_suggestions)
     }
 
     /// Forgets the word without touching text already on screen.
@@ -199,8 +201,12 @@ impl Engine {
     }
 
     /// Sends the edit to `desired` and commits it only if the OS accepted every event.
-    fn show<S: InputSink>(&mut self, sink: &mut S, desired: &str) -> Step {
-        let edit = edit_diff(&self.shown, desired);
+    fn show<S: InputSink>(&mut self, sink: &mut S, desired: &str, fix_suggestions: bool) -> Step {
+        let mut edit = edit_diff(&self.shown, desired);
+        if fix_suggestions && edit.backspaces > 0 {
+            edit.guard = true;
+            edit.backspaces += 1;
+        }
         match deliver(sink, &edit) {
             Delivery::Complete => {
                 self.shown = desired.to_owned();
@@ -252,10 +258,12 @@ pub fn decide_key<S: InputSink>(engine: &mut Engine, sink: &mut S, event: &KeyEv
         engine.set_z_clears_tone(event.z_clears_tone);
     }
     if event.vk == VK_BACK {
-        return engine.backspace(sink);
+        return engine.backspace(sink, event.fix_suggestions);
     }
     match event.translated {
-        Some(c) if c.is_ascii() && !is_boundary_for(event.method, c) => engine.typed(sink, c),
+        Some(c) if c.is_ascii() && !is_boundary_for(event.method, c) => {
+            engine.typed(sink, c, event.fix_suggestions)
+        }
         _ => {
             engine.reset();
             Step::Pass
@@ -309,6 +317,7 @@ mod tests {
             active: true,
             method: InputMethod::Telex,
             z_clears_tone: true,
+            fix_suggestions: false,
         }
     }
 
@@ -328,6 +337,7 @@ mod tests {
         Edit {
             backspaces,
             insert: insert.to_vec(),
+            guard: false,
         }
     }
 
@@ -661,6 +671,37 @@ mod tests {
             }
         }
         assert_eq!(screen, "tiếng");
+    }
+
+    #[test]
+    fn suggestion_guard_clears_app_inline_selection_before_replacing() {
+        let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
+        let key = |c| KeyEvent {
+            fix_suggestions: true,
+            ..letter(c)
+        };
+        for c in "dat".chars() {
+            assert_eq!(press(&mut engine, &mut sink, key(c)), Step::Swallow);
+        }
+        assert_eq!(press(&mut engine, &mut sink, key('a')), Step::Swallow);
+        assert_eq!(
+            sink.last(),
+            Edit {
+                backspaces: 3,
+                insert: vec![0x00E2, 0x0074],
+                guard: true,
+            }
+        );
+    }
+
+    #[test]
+    fn suggestion_guard_is_off_without_the_app_flag() {
+        let (mut engine, mut sink) = (Engine::default(), FakeSink::default());
+        for c in "dat".chars() {
+            press(&mut engine, &mut sink, letter(c));
+        }
+        assert_eq!(press(&mut engine, &mut sink, letter('a')), Step::Swallow);
+        assert_eq!(sink.last(), edit(2, &[0x00E2, 0x0074]));
     }
 
     #[test]
