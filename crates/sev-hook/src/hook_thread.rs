@@ -767,7 +767,7 @@ impl InputSink for SendInputSink {
     }
 }
 
-/// Validates that `exe` is `sev-tray.exe` and prepares the `runas` request. Pure: launches nothing.
+/// Validates that `exe` is `S-EV.exe` and prepares the `runas` request. Pure: launches nothing.
 pub fn elevation_request(exe: &Path) -> Result<crate::ElevationRequest, crate::ElevationError> {
     use crate::{ElevationError, ElevationRequest, RUNAS_VERB, TRAY_EXE_NAME};
     if !exe
@@ -1033,7 +1033,7 @@ mod tests {
             "notepad.exe",
             "code.exe",
             "windows terminal.exe",
-            "sev-tray.exe",
+            "S-EV.exe",
         ] {
             assert!(
                 !uses_suggestion_guard(app),

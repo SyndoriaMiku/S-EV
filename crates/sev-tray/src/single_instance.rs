@@ -9,7 +9,7 @@ pub struct AlreadyRunning;
 
 impl std::fmt::Display for AlreadyRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("another S-EV tray instance is already running")
+        f.write_str("another S-EV instance is already running")
     }
 }
 
@@ -60,7 +60,7 @@ impl<B: InstanceBackend> SingleInstance<B> {
 
     pub fn acquire_or_message(&mut self) -> Result<(), String> {
         self.acquire()
-            .map_err(|error| format!("S-EV tray could not start: {error}"))
+            .map_err(|error| format!("S-EV could not start: {error}"))
     }
 
     pub fn release(&mut self) {
@@ -227,7 +227,7 @@ mod tests {
     }
 
     fn exe() -> std::path::PathBuf {
-        std::env::temp_dir().join("sev-tray.exe")
+        std::env::temp_dir().join("S-EV.exe")
     }
 
     #[test]
@@ -266,7 +266,7 @@ mod tests {
         fail.set(true);
         let mut instance = SingleInstance::new(backend);
         let error = instance.acquire_or_message().unwrap_err();
-        assert!(error.contains("another S-EV tray instance is already running"));
+        assert!(error.contains("another S-EV instance is already running"));
         assert!(!instance.is_held());
     }
 

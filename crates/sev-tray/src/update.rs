@@ -109,7 +109,7 @@ fn replacement_plan(
     destination_dir: &Path,
     version: &str,
 ) -> Result<ReplacementPlan, String> {
-    let exe = source_dir.join("sev-tray.exe");
+    let exe = source_dir.join("S-EV.exe");
     let dll = source_dir.join("sev_tsf.dll");
     let hash_file = |path: &Path| -> Result<String, String> {
         let metadata = std::fs::metadata(path)
@@ -132,7 +132,7 @@ fn replacement_plan(
         .as_millis();
     let backup_dir =
         destination_dir.join(format!(".sev-update-backup-{}-{nonce}", std::process::id()));
-    let result_file = result_path(&destination_dir.join("sev-tray.exe"));
+    let result_file = result_path(&destination_dir.join("S-EV.exe"));
     Ok(ReplacementPlan {
         version: version.to_owned(),
         source_dir: source_dir.to_path_buf(),
@@ -355,7 +355,7 @@ fn ps_quote(path: &Path) -> String {
 }
 
 fn find_exe_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
-    if dir.join("sev-tray.exe").is_file() {
+    if dir.join("S-EV.exe").is_file() {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -415,18 +415,18 @@ while ((Get-Date) -lt $deadline -and (Get-Process -Id $ProcessId -ErrorAction Si
   Start-Sleep -Milliseconds 200
 }
 if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
-  try { Write-Result $false 'Tray process did not exit within 60 seconds.' $null } catch {}
+  try { Write-Result $false 'S-EV process did not exit within 60 seconds.' $null } catch {}
   exit 1
 }
-$newExe = Join-Path $Source 'sev-tray.exe'
+$newExe = Join-Path $Source 'S-EV.exe'
 $newDll = Join-Path $Source 'sev_tsf.dll'
-$dstExe = Join-Path $Dest 'sev-tray.exe'
+$dstExe = Join-Path $Dest 'S-EV.exe'
 $dstDll = Join-Path $Dest 'sev_tsf.dll'
-$backupExe = Join-Path $Backup 'sev-tray.exe.copy'
+$backupExe = Join-Path $Backup 'S-EV.exe.copy'
 $backupDll = Join-Path $Backup 'sev_tsf.dll.copy'
-$oldExe = Join-Path $Backup 'sev-tray.exe.original'
+$oldExe = Join-Path $Backup 'S-EV.exe.original'
 $oldDll = Join-Path $Backup 'sev_tsf.dll.original'
-$tmpExe = Join-Path $Dest '.sev-tray.exe.update.tmp'
+$tmpExe = Join-Path $Dest '.S-EV.exe.update.tmp'
 $tmpDll = Join-Path $Dest '.sev_tsf.dll.update.tmp'
 $exeMoved = $false
 $dllMoved = $false
@@ -546,7 +546,7 @@ fn update(current_version: &str, exe: &Path) -> Result<UpdateOutcome, String> {
         .map_err(|err| format!("Không tạo được thư mục giải nén: {err}"))?;
     extract_zip(&zip_path, &extract_dir)?;
     let source = find_exe_dir(&extract_dir, 3)
-        .ok_or_else(|| "Gói cập nhật không chứa sev-tray.exe.".to_owned())?;
+        .ok_or_else(|| "Gói cập nhật không chứa S-EV.exe.".to_owned())?;
     let destination = exe
         .parent()
         .ok_or_else(|| "Không xác định được thư mục cài đặt.".to_owned())?;
@@ -608,7 +608,7 @@ mod tests {
     fn consumes_helper_result_once_from_install_folder() {
         let dir = std::env::temp_dir().join(format!("sev-update-result-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("sev-tray.exe");
+        let exe = dir.join("S-EV.exe");
         let path = result_path(&exe);
         std::fs::write(
             &path,
@@ -645,9 +645,9 @@ mod tests {
 
     #[test]
     fn update_result_path_is_stable_for_one_installation_and_distinct_between_installs() {
-        let first = result_path(Path::new(r"C:\Tools\One\sev-tray.exe"));
-        assert_eq!(first, result_path(Path::new(r"C:\Tools\One\sev-tray.exe")));
-        assert_ne!(first, result_path(Path::new(r"C:\Tools\Two\sev-tray.exe")));
+        let first = result_path(Path::new(r"C:\Tools\One\S-EV.exe"));
+        assert_eq!(first, result_path(Path::new(r"C:\Tools\One\S-EV.exe")));
+        assert_ne!(first, result_path(Path::new(r"C:\Tools\Two\S-EV.exe")));
     }
 
     #[test]
@@ -657,7 +657,7 @@ mod tests {
         let destination = dir.join("install");
         std::fs::create_dir_all(&destination).unwrap();
         assert!(replacement_plan(&dir, &destination, "v0.2.1").is_err());
-        std::fs::write(dir.join("sev-tray.exe"), b"exe").unwrap();
+        std::fs::write(dir.join("S-EV.exe"), b"exe").unwrap();
         assert!(replacement_plan(&dir, &destination, "v0.2.1").is_err());
         std::fs::write(dir.join("sev_tsf.dll"), b"dll").unwrap();
         let plan = replacement_plan(&dir, &destination, "v0.2.1").unwrap();

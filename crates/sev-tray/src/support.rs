@@ -186,7 +186,7 @@ pub fn create_bundle(exe: &Path, report: &str) -> Result<PathBuf, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let parent = exe
         .parent()
-        .ok_or_else(|| "Không xác định được thư mục sev-tray.exe.".to_owned())?;
+        .ok_or_else(|| "Không xác định được thư mục S-EV.exe.".to_owned())?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| format!("Không lấy được thời gian hệ thống: {error}"))?
@@ -385,7 +385,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sev-support-repeat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("sev-tray.exe");
+        let exe = dir.join("S-EV.exe");
         let first = create_bundle(&exe, "first").unwrap();
         let second = create_bundle(&exe, "second").unwrap();
         let third = create_bundle(&exe, "third").unwrap();
@@ -433,7 +433,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sev-support-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("sev-tray.exe");
+        let exe = dir.join("S-EV.exe");
         let path = create_bundle(&exe, "safe test report").unwrap();
         assert_eq!(path.parent(), Some(dir.as_path()));
         assert!(

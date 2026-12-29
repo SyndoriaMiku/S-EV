@@ -62,7 +62,7 @@ impl fmt::Display for TsfAdminError {
         match self {
             Self::InvalidExe(path) => write!(
                 f,
-                "only sev-tray.exe can run TSF admin helpers: {}",
+                "only S-EV.exe can run TSF admin helpers: {}",
                 path.display()
             ),
             Self::Cancelled => f.write_str("TSF administration was cancelled in the UAC prompt"),
@@ -76,7 +76,7 @@ impl fmt::Display for TsfAdminError {
             }
             Self::MissingDll(path) => write!(
                 f,
-                "sev_tsf.dll was not found beside sev-tray.exe: {}",
+                "sev_tsf.dll was not found beside S-EV.exe: {}",
                 path.display()
             ),
             Self::LoadDll(message) => write!(f, "could not load sev_tsf.dll: {message}"),
@@ -115,7 +115,7 @@ pub fn success_message(action: TsfAdminAction, state: TsfState) -> String {
                 .to_owned()
         }
         TsfAdminAction::Register => {
-            "TSF registration command finished, but the S-EV TSF registration was not detected. Check that sev_tsf.dll is beside sev-tray.exe and try again."
+            "TSF registration command finished, but the S-EV TSF registration was not detected. Check that sev_tsf.dll is beside S-EV.exe and try again."
                 .to_owned()
         }
         TsfAdminAction::Unregister if !state.registered => {
@@ -164,7 +164,7 @@ impl TsfAdminOps for SystemTsfAdmin {
         if !self
             .exe
             .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("sev-tray.exe"))
+            .is_some_and(|name| name.eq_ignore_ascii_case("S-EV.exe"))
         {
             return Err(TsfAdminError::InvalidExe(self.exe.clone()));
         }
@@ -221,8 +221,8 @@ impl TsfAdminOps for SystemTsfAdmin {
 }
 
 pub fn run_tsf_helper(action: TsfAdminAction) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("could not locate sev-tray.exe: {error}"))?;
+    let exe =
+        std::env::current_exe().map_err(|error| format!("could not locate S-EV.exe: {error}"))?;
     let dll = sibling_dll_path(&exe);
     if !dll.is_file() {
         return Err(TsfAdminError::MissingDll(dll).to_string());
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn sibling_dll_is_next_to_exe() {
         assert_eq!(
-            sibling_dll_path(Path::new(r"C:\Tools\S-EV\sev-tray.exe")),
+            sibling_dll_path(Path::new(r"C:\Tools\S-EV\S-EV.exe")),
             Path::new(r"C:\Tools\S-EV\sev_tsf.dll")
         );
     }

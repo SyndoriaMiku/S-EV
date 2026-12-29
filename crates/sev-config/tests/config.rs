@@ -52,7 +52,7 @@ fn partial_config_fills_defaults_and_empty_hotkey_is_none() {
 
 #[test]
 fn config_path_is_sibling_of_executable() {
-    let exe = Path::new("portable").join("sev-tray.exe");
+    let exe = Path::new("portable").join("S-EV.exe");
     assert_eq!(config_path(&exe), Path::new("portable").join("sev.json"));
 }
 

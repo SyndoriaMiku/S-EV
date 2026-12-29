@@ -4,6 +4,10 @@ version = "0.2.10"
 edition.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "S-EV"
+path = "src/main.rs"
+
 [dependencies]
 sev-config = { path = "../sev-config" }
 sev-hook = { path = "../sev-hook" }
