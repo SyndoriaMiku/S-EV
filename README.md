@@ -27,10 +27,12 @@ cạnh DLL **TSF** tùy chọn `sev_tsf.dll`, hỗ trợ hai cơ chế nhập **
 - **Backspace chính xác**: xoá đúng một ký tự logic, kể cả ký tự tiếng Việt do
   S-EV tạo ra.
 - **An toàn với gợi ý tự động trong ô nhập**: ở cơ chế Hook, khi sửa từ có xoá
-  ký tự trong Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Chromium và Excel,
-  S-EV gửi tạm một ký tự đệm `·` (`U+00B7`) rồi thêm một lần Backspace. Ký tự
-  đệm thay thế vùng gợi ý đang được chọn và bị xoá ngay, tránh việc gợi ý ăn
-  mất Backspace thật (ví dụ Chrome biến `data` thành `daât` thay vì `dât`).
+  ký tự trong trình duyệt Chromium (Chrome, Edge, Brave, Sogou Explorer và các
+  trình duyệt khác nạp `chrome.dll`/`chrome_elf.dll`/`msedge.dll`/`msedge_elf.dll`),
+  Firefox, Opera, Vivaldi, Chromium và Excel, S-EV gửi tạm một ký tự đệm `·`
+  (`U+00B7`) rồi thêm một lần Backspace. Ký tự đệm thay thế vùng gợi ý đang
+  được chọn và bị xoá ngay, tránh việc gợi ý ăn mất Backspace thật (ví dụ
+  Chrome biến `data` thành `daât` thay vì `dât`).
 - **Hai cơ chế nhập**:
   - **Hook** - chạy trực tiếp, không cần cài đặt, bắt phím ở cấp hệ thống.
   - **TSF** - dịch vụ văn bản Windows Text Services Framework, tích hợp vào bố

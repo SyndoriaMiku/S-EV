@@ -14,13 +14,17 @@ pub const MAX_SNAPSHOT_AGE: Duration = Duration::from_millis(1000);
 /// Worker refresh period, so a snapshot stays fresh through idle time while the hook runs.
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Reads the foreground window and its process name. Implemented with Win32 in production and
-/// with a fake in tests.
+/// Reads the foreground window and its process information. Implemented with Win32 in production
+/// and with a fake in tests.
 pub trait Foreground: Send {
     /// Handle of the foreground window, or 0 when there is none.
     fn window(&mut self) -> isize;
     /// Lowercase executable basename of the window's process, if it can be read.
     fn basename(&mut self, window: isize) -> Option<String>;
+    /// Whether the window's process has Chromium browser modules loaded.
+    fn chromium(&mut self, _window: isize) -> bool {
+        false
+    }
 }
 
 /// What the worker last observed about the foreground window.
@@ -28,24 +32,29 @@ pub trait Foreground: Send {
 pub struct Snapshot {
     pub window: isize,
     pub basename: Option<String>,
+    pub chromium: bool,
     pub taken: Instant,
 }
 
 /// Shared snapshot slot. The callback only ever try-locks it.
 pub type Slot = Mutex<Option<Snapshot>>;
 
-/// Records the current foreground window and its name. Runs on the worker, never the callback.
+/// Records the current foreground window and its process information. Runs on the worker, never
+/// the callback.
 pub fn refresh<F: Foreground>(slot: &Slot, foreground: &mut F, now: Instant) {
     let window = foreground.window();
-    let basename = if window == 0 {
-        None
+    let (basename, chromium) = if window == 0 {
+        (None, false)
     } else {
-        foreground.basename(window)
+        let basename = foreground.basename(window);
+        let chromium = basename.is_some() && foreground.chromium(window);
+        (basename, chromium)
     };
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(Snapshot {
             window,
             basename,
+            chromium,
             taken: now,
         });
     }
@@ -62,21 +71,22 @@ pub fn context_worker<F: Foreground>(slot: Arc<Slot>, requests: Receiver<()>, mu
     }
 }
 
-/// Lowercase executable basename when Telex applies to `window`, otherwise `None`. Never blocks.
-pub fn active_basename(
+/// Foreground process basename and Chromium status when Telex applies to `window`, otherwise
+/// `None`. Never blocks.
+pub fn active_app(
     slot: &Slot,
     requests: &SyncSender<()>,
     config: &RwLock<Config>,
     window: isize,
     now: Instant,
-) -> Option<String> {
-    let Some(basename) = fresh_basename(slot, window, now) else {
+) -> Option<(String, bool)> {
+    let Some((basename, chromium)) = fresh_app(slot, window, now) else {
         // Full queue means a refresh is already pending, so skipping is fine.
         let _ = requests.try_send(());
         return None;
     };
     let config = config.try_read().ok()?;
-    app_allows(&config, &basename).then_some(basename)
+    app_allows(&config, &basename).then_some((basename, chromium))
 }
 
 /// Whether Telex applies to the window `window`. Never blocks. A busy lock, a missing, stale or
@@ -88,11 +98,12 @@ pub fn telex_active(
     window: isize,
     now: Instant,
 ) -> bool {
-    active_basename(slot, requests, config, window, now).is_some()
+    active_app(slot, requests, config, window, now).is_some()
 }
 
-/// Basename from a snapshot of `window` no older than `MAX_SNAPSHOT_AGE`. Busy slot means `None`.
-fn fresh_basename(slot: &Slot, window: isize, now: Instant) -> Option<String> {
+/// Process info from a snapshot of `window` no older than `MAX_SNAPSHOT_AGE`. Busy slot means
+/// `None`.
+fn fresh_app(slot: &Slot, window: isize, now: Instant) -> Option<(String, bool)> {
     let Ok(guard) = slot.try_lock() else {
         return None;
     };
@@ -102,7 +113,7 @@ fn fresh_basename(slot: &Slot, window: isize, now: Instant) -> Option<String> {
         return None;
     }
     let basename = snapshot.basename.as_deref()?;
-    (!basename.is_empty()).then(|| basename.to_owned())
+    (!basename.is_empty()).then(|| (basename.to_owned(), snapshot.chromium))
 }
 
 fn app_allows(config: &Config, basename: &str) -> bool {
@@ -121,13 +132,15 @@ mod tests {
     use sev_config::{Backend, Config};
 
     use super::{
-        Foreground, MAX_SNAPSHOT_AGE, Slot, Snapshot, context_worker, refresh, telex_active,
+        Foreground, MAX_SNAPSHOT_AGE, Slot, Snapshot, active_app, context_worker, refresh,
+        telex_active,
     };
 
     /// Fake foreground: a fixed window and a table of executable names.
     struct FakeForeground {
         window: isize,
         names: HashMap<isize, String>,
+        chromium: HashMap<isize, bool>,
     }
 
     impl Foreground for FakeForeground {
@@ -138,6 +151,10 @@ mod tests {
         fn basename(&mut self, window: isize) -> Option<String> {
             self.names.get(&window).cloned()
         }
+
+        fn chromium(&mut self, window: isize) -> bool {
+            self.chromium.get(&window).copied().unwrap_or(false)
+        }
     }
 
     /// Windows 7 is notepad, 8 is code, and 9 has no readable process name.
@@ -145,6 +162,7 @@ mod tests {
         FakeForeground {
             window,
             names: HashMap::from([(7, "notepad.exe".to_owned()), (8, "code.exe".to_owned())]),
+            chromium: HashMap::new(),
         }
     }
 
@@ -152,6 +170,7 @@ mod tests {
         Snapshot {
             window,
             basename: basename.map(str::to_owned),
+            chromium: false,
             taken,
         }
     }
@@ -292,6 +311,29 @@ mod tests {
         let (tx, _rx) = requests();
         let config = RwLock::new(Config::default());
         assert!(telex_active(&slot, &tx, &config, 8, taken));
+    }
+
+    #[test]
+    fn refresh_records_chromium_engine_detection_for_the_foreground_app() {
+        let taken = Instant::now();
+        let slot: Slot = Mutex::new(None);
+        let mut fg = foreground(7);
+        fg.names.insert(7, "unknown-browser.exe".to_owned());
+        fg.chromium.insert(7, true);
+        refresh(&slot, &mut fg, taken);
+        {
+            let recorded = slot.lock().unwrap();
+            assert_eq!(
+                recorded.as_ref().map(|snapshot| snapshot.chromium),
+                Some(true)
+            );
+        }
+        let (tx, _rx) = requests();
+        let config = RwLock::new(Config::default());
+        assert_eq!(
+            active_app(&slot, &tx, &config, 7, taken),
+            Some(("unknown-browser.exe".to_owned(), true))
+        );
     }
 
     #[test]

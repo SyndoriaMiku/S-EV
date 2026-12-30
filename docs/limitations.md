@@ -92,12 +92,14 @@ Verification already performed:
   ignored as key bounce. Key-repeat downs have no intervening key-up and are
   unaffected.
 - Hook cannot see the app's caret, selection, or inline suggestion/autocomplete
-  state. For listed browsers (Chrome, Edge, Firefox, Brave, Opera, Vivaldi,
-  Chromium) and Excel, edits that delete characters first inject a transient
-  Unicode middle dot (`U+00B7`) and add one Backspace so an inline suggestion
-  selection is replaced and removed instead of consuming a real Backspace. This
-  mirrors EVKey's suggestion fix; other apps with app-owned selections still
-  have the Hook limitation. There is no composition range to isolate.
+  state. For browsers loading Chromium modules (`chrome.dll`, `chrome_elf.dll`,
+  `msedge.dll`, `msedge_elf.dll`), the known fallback list (Chrome, Edge,
+  Firefox, Brave, Opera, Vivaldi, Chromium, Sogou Explorer) and Excel, edits
+  that delete characters first inject a transient Unicode middle dot
+  (`U+00B7`) and add one Backspace so an inline suggestion selection is replaced
+  and removed instead of consuming a real Backspace. This mirrors EVKey's
+  suggestion fix; other apps with app-owned selections still have the Hook
+  limitation. There is no composition range to isolate.
 - Apps that use raw input, read keyboard state directly, run games with
   anti-cheat, or reject synthetic input may ignore, duplicate, or flag S-EV's
   `SendInput` events. Text may be dropped, delayed, or inserted out of order if
