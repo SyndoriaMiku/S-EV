@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use crate::context::{Foreground, Slot, active_basename, context_worker};
+use crate::context::{Foreground, Slot, active_app, context_worker};
 use crate::edit_diff::{Edit, SUGGESTION_GUARD};
 use crate::input::{Engine, InputSink, KeyEvent, Origin, Step, decide_key, origin_of};
 
@@ -284,7 +284,7 @@ impl HookController {
         let worker_slot = Arc::clone(&SLOT);
         let worker = thread::Builder::new()
             .name("sev-context".into())
-            .spawn(move || context_worker(worker_slot, request_rx, Win32Foreground))
+            .spawn(move || context_worker(worker_slot, request_rx, Win32Foreground::new()))
             .map_err(|err| HookError::Thread(err.to_string()))?;
         set_shared(config, request_tx);
 
@@ -556,30 +556,77 @@ fn active_settings_now(window: isize) -> Option<(InputMethod, bool, bool)> {
     let requests = requests.as_ref()?;
     let config = CONFIG.try_lock().ok()?;
     let config = config.as_ref()?;
-    let basename = active_basename(&SLOT, requests, config, window, Instant::now())?;
+    let (basename, chromium) = active_app(&SLOT, requests, config, window, Instant::now())?;
     let config = config.try_read().ok()?;
     Some((
         config.input_method,
         config.z_clears_tone,
-        uses_suggestion_guard(&basename),
+        uses_suggestion_guard(&basename, chromium),
     ))
 }
 
 /// Browser and Excel edit controls can own an inline suggestion selection that a plain Backspace
-/// deletes instead of S-EV's character; the guard edit absorbs that selection first.
-pub fn uses_suggestion_guard(basename: &str) -> bool {
+/// deletes instead of S-EV's character; the guard edit absorbs that selection first. Chromium
+/// browsers are detected by loaded modules, with basename fallbacks for known apps.
+pub fn uses_suggestion_guard(basename: &str, chromium: bool) -> bool {
+    chromium
+        || matches!(
+            basename,
+            "chrome.exe"
+                | "msedge.exe"
+                | "microsoftedge.exe"
+                | "brave.exe"
+                | "firefox.exe"
+                | "opera.exe"
+                | "vivaldi.exe"
+                | "chromium.exe"
+                | "sogouexplorer.exe"
+                | "excel.exe"
+        )
+}
+
+fn is_chromium_module(name: &str) -> bool {
     matches!(
-        basename,
-        "chrome.exe"
-            | "msedge.exe"
-            | "microsoftedge.exe"
-            | "brave.exe"
-            | "firefox.exe"
-            | "opera.exe"
-            | "vivaldi.exe"
-            | "chromium.exe"
-            | "excel.exe"
+        name.to_ascii_lowercase().as_str(),
+        "chrome.dll" | "chrome_elf.dll" | "msedge.dll" | "msedge_elf.dll"
     )
+}
+
+fn process_loads_chromium_modules(process_id: u32) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+        TH32CS_SNAPMODULE32,
+    };
+
+    // SAFETY: creates a toolhelp snapshot for the process; the handle is closed below.
+    let Ok(snapshot) =
+        (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process_id) })
+    else {
+        return false;
+    };
+    let mut entry = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = false;
+    // SAFETY: `snapshot` is a valid snapshot handle and `entry` has the required size.
+    let mut more = unsafe { Module32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let len = entry
+            .szModule
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szModule.len());
+        if is_chromium_module(&String::from_utf16_lossy(&entry.szModule[..len])) {
+            found = true;
+            break;
+        }
+        // SAFETY: `snapshot` and `entry` remain valid for the next module entry.
+        more = unsafe { Module32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    // SAFETY: `snapshot` came from CreateToolhelp32Snapshot above and is closed once.
+    let _ = unsafe { CloseHandle(snapshot) };
+    found
 }
 
 unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -608,7 +655,17 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
 }
 
 /// Reads the real foreground window's process. Runs only on the context worker.
-struct Win32Foreground;
+struct Win32Foreground {
+    chromium_cache: Option<(isize, u32, bool)>,
+}
+
+impl Win32Foreground {
+    fn new() -> Self {
+        Self {
+            chromium_cache: None,
+        }
+    }
+}
 
 impl Foreground for Win32Foreground {
     fn window(&mut self) -> isize {
@@ -644,6 +701,24 @@ impl Foreground for Win32Foreground {
         Some(process_basename(&String::from_utf16_lossy(
             &path[..length as usize],
         )))
+    }
+
+    fn chromium(&mut self, window: isize) -> bool {
+        let hwnd = HWND(window as *mut c_void);
+        let mut process_id = 0u32;
+        // SAFETY: `process_id` is valid for writes; an invalid window yields process id 0.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+        if process_id == 0 {
+            return false;
+        }
+        if let Some((cached_window, cached_pid, value)) = self.chromium_cache {
+            if cached_window == window && cached_pid == process_id {
+                return value;
+            }
+        }
+        let value = process_loads_chromium_modules(process_id);
+        self.chromium_cache = Some((window, process_id, value));
+        value
     }
 }
 
@@ -823,7 +898,8 @@ mod tests {
 
     use super::{
         HookWatchdog, KEY_BOUNCE_WINDOW, KeyDebounce, ModifierState, detect_modifiers, edit_inputs,
-        is_supported_layout, process_basename, uses_suggestion_guard, with_state,
+        is_chromium_module, is_supported_layout, process_basename, process_loads_chromium_modules,
+        uses_suggestion_guard, with_state,
     };
     use crate::edit_diff::edit_diff;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1025,9 +1101,13 @@ mod tests {
             "msedge.exe",
             "firefox.exe",
             "brave.exe",
+            "sogouexplorer.exe",
             "excel.exe",
         ] {
-            assert!(uses_suggestion_guard(app), "{app} should use the guard");
+            assert!(
+                uses_suggestion_guard(app, false),
+                "{app} should use the guard"
+            );
         }
         for app in [
             "notepad.exe",
@@ -1036,9 +1116,41 @@ mod tests {
             "S-EV.exe",
         ] {
             assert!(
-                !uses_suggestion_guard(app),
+                !uses_suggestion_guard(app, false),
                 "{app} should not use the guard"
             );
+        }
+    }
+
+    #[test]
+    fn suggestion_guard_accepts_chromium_engine_detection() {
+        assert!(uses_suggestion_guard("unknown-browser.exe", true));
+        assert!(!uses_suggestion_guard("unknown-browser.exe", false));
+    }
+
+    #[test]
+    fn chromium_module_snapshot_works_for_a_process_without_chromium() {
+        assert!(!process_loads_chromium_modules(std::process::id()));
+    }
+
+    #[test]
+    fn chromium_module_detection_matches_standard_browser_modules_only() {
+        for name in [
+            "chrome.dll",
+            "CHROME_ELF.DLL",
+            "msedge.dll",
+            "msedge_elf.dll",
+        ] {
+            assert!(is_chromium_module(name), "{name} should match");
+        }
+        for name in [
+            "libcef.dll",
+            "chrome.exe",
+            "SogouExplorer.exe",
+            "node.dll",
+            "electron.exe",
+        ] {
+            assert!(!is_chromium_module(name), "{name} should not match");
         }
     }
 
